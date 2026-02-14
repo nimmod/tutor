@@ -1,0 +1,192 @@
+Add the following section verbatim to both the Backend and UI handoff documents.
+
+---
+
+# Deferred Capabilities (V1 Roadmap)
+
+## V1: Long-Horizon Domain Continuity
+
+### Status
+
+Architecturally supported in V0 (via persistent `learner_state`, mastery decay, and retrieval scheduling), but not fully operationalized. Explicit resumption policies and domain scoping are deferred to V1 to avoid premature complexity.
+
+---
+
+## 1. Domain Tracks
+
+### Problem
+
+Large domains (e.g., “Buddhism”) are too broad to function as a single undifferentiated concept graph.
+
+### V1 Addition
+
+Introduce `tracks` as scoped learning paths within a domain.
+
+Example:
+
+* Domain: Buddhism
+
+  * Track: Foundations
+  * Track: Zen Practice
+  * Track: Madhyamaka
+  * Track: Ethics & Precepts
+
+### Schema (V1)
+
+```
+tracks (
+    id UUID PRIMARY KEY,
+    domain_id UUID,
+    name TEXT,
+    description TEXT
+)
+```
+
+`concepts` gain optional `track_id`.
+
+### V0 Behavior
+
+Single implicit track. No UI for track switching.
+
+---
+
+## 2. Structured Resumption Policy
+
+### Problem
+
+Returning after extended inactivity requires structured re-entry.
+
+### V1 Addition
+
+Deterministic resumption logic:
+
+On domain re-entry:
+
+1. Apply mastery decay
+2. Count overdue retrieval items
+3. If overdue_count > threshold → enter Retrieval Sprint
+4. If inactivity > N days → run Mini Diagnostic
+5. Else resume current objective
+
+### V0 Behavior
+
+Resume last objective without structured re-entry.
+
+---
+
+## 3. Mini Diagnostic Mode
+
+### Purpose
+
+Lightweight re-baselining after inactivity.
+
+### Trigger
+
+* inactivity_days > threshold
+* mastery variance unstable
+
+### Behavior
+
+* 3–5 targeted questions
+* Focus on last active concepts
+* Deterministic exit rules (same structure as Mode 0)
+
+### V0 Behavior
+
+Full Mode 0 only at domain start.
+
+---
+
+## 4. Retrieval Sprint Mode
+
+### Purpose
+
+Prevent retrieval backlog from overwhelming learner.
+
+### Behavior
+
+* Short burst (5–10 minutes)
+* Clears highest-priority overdue concepts
+* No new concept advancement
+
+### V0 Behavior
+
+Retrieval interleaved opportunistically.
+
+---
+
+## 5. Lightweight Domain Narrative Memory
+
+### Purpose
+
+Maintain long-term coherence without storing full transcript.
+
+### V1 Addition
+
+Maintain a small persistent summary field:
+
+```
+domain_progress_summary TEXT
+```
+
+Updated periodically by backend.
+
+Example:
+
+> “Completed Four Noble Truths and Eightfold Path. Currently working on dependent origination and emptiness introduction.”
+
+This is not a journal.
+It is structural context.
+
+### V0 Behavior
+
+No narrative continuity beyond objective state.
+
+---
+
+## 6. Multi-Session Evolution (Future)
+
+V1 may introduce:
+
+* Explicit session history
+* Session archive
+* Resume previous session
+* Parallel track work (one active at a time)
+
+Not implemented in V0.
+
+---
+
+# Design Discipline
+
+These features are intentionally deferred to:
+
+* Protect V0 simplicity
+* Validate core cognitive engine
+* Avoid premature DAG expansion
+* Avoid UI complexity creep
+
+V0 remains:
+
+* Single active domain
+* Single implicit track
+* Deterministic resume
+* No multi-tab concurrency
+
+---
+
+# Promotion Criteria to V1
+
+Do not implement V1 features until:
+
+1. Mastery decay validated across ≥ 50 attempts
+2. 80/20 controller stable
+3. Diagnostic mode stable
+4. SSE session lock stable
+5. Retrieval scheduling validated across multi-day tests
+
+Only then expand to long-horizon domain continuity features.
+
+---
+
+This section formally captures long-term domain work (e.g., “Buddhism over months”) as planned evolution without destabilizing V0.

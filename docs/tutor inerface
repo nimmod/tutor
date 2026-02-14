@@ -1,0 +1,465 @@
+# Agentic Multi-Mode Tutor
+
+# V0 Web Interface Handoff Document (Fully Wired)
+
+This document specifies the complete V0 UI contract, data flow, event model, and backend interaction layer.
+
+It assumes:
+
+* PostgreSQL authoritative state
+* Two-loop runtime (Foreground + Background)
+* Session locking enforced in DB
+* Deterministic mastery math
+* SSE used for streaming + status push
+
+This UI is a thin deterministic client.
+
+---
+
+# 1. System-Level Interaction Model
+
+## Turn Lifecycle (Authoritative)
+
+```
+READY
+ → User submits input
+ → UI locks
+ → Foreground streaming begins
+ → Foreground completes
+ → Session marked EVALUATING
+ → Background evaluation runs
+ → Backend pushes READY via SSE
+ → UI unlocks
+```
+
+Invariant: No overlapping turns.
+
+---
+
+# 2. Frontend Architecture
+
+## 2.1 Stack
+
+* Static HTML page
+* Minimal JS (vanilla or Alpine.js)
+* Tailwind CSS (optional)
+* SSE via native `EventSource`
+* No WebSockets
+* No polling
+
+---
+
+# 3. Layout Specification
+
+## 3.1 Page Structure
+
+```
+<App>
+ ├── HeaderBar
+ ├── TutorOutputPanel
+ ├── InputPanel
+ └── FooterProgress
+```
+
+Single-page application.
+
+---
+
+# 4. HeaderBar Component
+
+## Displays
+
+* Domain Name
+* Active Mode
+* Current Objective (concept name)
+* Session Status Badge
+
+## Status Badge States
+
+| State      | Color  | Input Enabled |
+| ---------- | ------ | ------------- |
+| READY      | Green  | Yes           |
+| EVALUATING | Yellow | No            |
+| DIAGNOSTIC | Blue   | Yes           |
+
+Header must update instantly on SSE status event.
+
+---
+
+# 5. TutorOutputPanel
+
+## Purpose
+
+Displays streamed tutor response.
+
+## Behavior
+
+* Foreground response streamed via SSE
+* Render chunks incrementally
+* Preserve markdown formatting
+* Auto-scroll to bottom on new chunk
+
+## SSE Events Handled
+
+```
+event: tutor_chunk
+data: "partial text"
+
+event: tutor_complete
+data: {}
+
+event: status_update
+data: "EVALUATING"
+```
+
+Foreground stream ends before background begins.
+
+---
+
+# 6. Unified Input Panel
+
+Single text input.
+
+## Elements
+
+* Textarea
+* Submit Button
+* “I’m Stuck” Button
+
+---
+
+## 6.1 Submit Button
+
+### On Click
+
+1. Check status == READY
+2. Disable input
+3. Send POST `/submit`
+4. Begin listening for streaming response
+
+### Payload
+
+```
+{
+  "session_id": "...",
+  "message": "User input"
+}
+```
+
+No client-side intent classification.
+
+---
+
+## 6.2 “I’m Stuck” Button
+
+### On Click
+
+1. Check status == READY
+2. Disable input
+3. Send POST `/submit`
+4. Payload:
+
+```
+{
+  "session_id": "...",
+  "message": "",
+  "signal": "FATIGUE"
+}
+```
+
+Backend interprets:
+
+* Increase scaffolding
+* Lower abstraction
+* Do not update mastery
+
+---
+
+# 7. FooterProgress
+
+Displays:
+
+* Current objective mastery %
+* Two prerequisite mastery %
+* Retrieval indicator (e.g., “Review due soon”)
+
+Pulled from backend state on:
+
+* Session load
+* Background completion
+
+No client-side caching.
+
+---
+
+# 8. SSE Infrastructure
+
+## 8.1 Persistent Status Channel
+
+On page load:
+
+```
+const eventSource = new EventSource("/events?session_id=...");
+```
+
+Handles:
+
+```
+event: status_update
+data: READY
+```
+
+When received:
+
+* Update Header status
+* Enable input
+
+---
+
+## 8.2 Foreground Streaming Endpoint
+
+### POST `/submit`
+
+Returns `StreamingResponse`.
+
+Stream format:
+
+```
+event: tutor_chunk
+data: "..."
+
+event: tutor_chunk
+data: "..."
+
+event: tutor_complete
+data: {}
+
+event: status_update
+data: EVALUATING
+```
+
+After `tutor_complete`:
+
+* Backend flips session to EVALUATING
+* Background worker begins
+
+---
+
+# 9. Backend Interaction Contracts
+
+## 9.1 POST /submit
+
+### Responsibilities
+
+* Validate session status == READY
+* Build TurnBrief
+* Perform intent classification
+* Execute foreground LLM call
+* Stream response
+* Set session status = EVALUATING
+* Trigger background evaluation
+
+### Intent Classification
+
+LLM returns:
+
+```
+{
+  "intent": "SUBMIT_ANSWER | CLARIFICATION | META"
+}
+```
+
+Routing:
+
+* SUBMIT_ANSWER → evaluation pipeline
+* CLARIFICATION → no mastery update
+* META → no mastery update
+
+UI unaware of routing.
+
+---
+
+## 9.2 GET /events
+
+SSE endpoint.
+
+Pushes:
+
+```
+event: status_update
+data: READY
+```
+
+Only when background completes.
+
+---
+
+# 10. Background Worker Flow
+
+After foreground completes:
+
+1. LLM evaluation classification
+2. Apply mastery decay
+3. Apply EMA update
+4. Update retrieval queue
+5. Log attempt
+6. Increment learner_state.version
+7. Set session_status = READY
+8. Emit SSE status_update
+
+No partial updates visible.
+
+---
+
+# 11. State Guardrails
+
+## UI Must Never:
+
+* Predict mastery
+* Modify state locally
+* Retry evaluation automatically
+* Unlock input prematurely
+* Cache session state
+
+All state from backend only.
+
+---
+
+# 12. Error Handling
+
+## 12.1 Foreground Failure
+
+If LLM call fails:
+
+* Status resets to READY
+* Display error message
+* Do not modify learner state
+
+---
+
+## 12.2 Background Failure
+
+If evaluation fails:
+
+* Log error
+* Reset session_status to READY
+* Notify user
+* Do not corrupt mastery
+
+---
+
+# 13. Loading & Latency Masking
+
+## TTFT Masking
+
+* Streaming tutor response begins immediately
+* No static spinner-only states
+
+## Background Masking
+
+* After tutor completes:
+
+  * Status badge changes to EVALUATING
+  * Short “Updating progress…” indicator shown
+  * Input disabled
+
+User sees deterministic state.
+
+---
+
+# 14. Security & Validation
+
+* session_id validated on every request
+* session lock enforced at DB layer
+* version incremented on every background update
+* no client-trusted flags
+
+---
+
+# 15. Accessibility Considerations (Minimal)
+
+* Keyboard submit
+* Visible status indicator
+* Clear focus management when input re-enabled
+* No motion-heavy animations
+
+---
+
+# 16. Explicit Non-Features
+
+Do not add:
+
+* Multi-tab session support
+* Offline caching
+* Rich analytics
+* Editable transcript
+* Full conversation history browsing
+* DAG visualizer
+* ChatGPT-style infinite scroll
+* Message editing
+
+---
+
+# 17. Deployment Notes
+
+* Serve via uvicorn + FastAPI
+* Single-process acceptable for V0
+* Background worker can be:
+
+  * FastAPI background task
+  * or Celery (optional)
+
+No Redis required for V0.
+
+---
+
+# 18. End-to-End Flow Summary
+
+1. User loads domain
+2. Mode 0 begins
+3. User submits
+4. Tutor streams response
+5. Session locks
+6. Backend evaluates
+7. SSE pushes READY
+8. UI unlocks
+9. Repeat
+
+Deterministic. Minimal. Constrained.
+
+---
+
+# 19. Stop Rule Before Expanding UI
+
+Do not expand UI until:
+
+* SSE stable
+* No race conditions
+* Mastery decay verified
+* Diagnostic mode exit validated
+* Difficulty controller tuned
+* Intent classification stable
+
+Only after that consider:
+
+* Graph views
+* Analytics
+* Multi-domain switching mid-session
+* UI personalization
+
+---
+
+# Final Summary
+
+This V0 UI:
+
+* Uses SSE for streaming and status
+* Enforces session lock
+* Uses unified input
+* Routes intent backend-side
+* Keeps client thin
+* Preserves backend invariants
+* Minimizes cognitive friction
+* Masks latency cleanly
+
+It is build-ready and aligned with the hardened V3 backend architecture.

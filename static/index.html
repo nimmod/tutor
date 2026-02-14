@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agentic Tutor V0</title>
+    <style>
+      :root {
+        --bg: #0b0d10;
+        --surface: #14171c;
+        --surface-raised: #1b1f26;
+        --ink: #e8ebef;
+        --muted: #a0a8b3;
+        --edge: #2a3039;
+        --ok: #9fd3b4;
+        --warn: #e2c792;
+        --diag: #a9bdd6;
+      }
+      body {
+        margin: 0;
+        font-family: "IBM Plex Sans", "Avenir Next", "Segoe UI", sans-serif;
+        background:
+          radial-gradient(circle at 10% 8%, #20242d 0%, rgba(18, 21, 26, 0.35) 32%, rgba(11, 13, 16, 0) 68%),
+          linear-gradient(180deg, #0d1014 0%, #08090c 100%);
+        color: var(--ink);
+      }
+      .app {
+        max-width: 960px;
+        margin: 24px auto;
+        padding: 0 16px 24px;
+      }
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 14px;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+        backdrop-filter: blur(4px);
+      }
+      .identity {
+        margin-top: 14px;
+        padding: 12px 16px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 10px;
+        align-items: center;
+      }
+      .identity-title {
+        font-size: 12px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      .identity-line {
+        margin-top: 3px;
+        font-size: 14px;
+      }
+      .identity-line code {
+        font-family: "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
+        font-size: 12px;
+        background: #20242b;
+        border: 1px solid #313844;
+        border-radius: 6px;
+        padding: 2px 6px;
+        color: #c8d0db;
+      }
+      .identity-controls {
+        display: grid;
+        gap: 8px;
+        justify-items: end;
+      }
+      .identity-controls label {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .identity-controls select {
+        min-width: 220px;
+        border: 1px solid #373d47;
+        border-radius: 8px;
+        padding: 7px 9px;
+        font: inherit;
+        background: var(--surface-raised);
+        color: var(--ink);
+      }
+      .subject-context {
+        margin-top: 14px;
+        padding: 12px 16px;
+      }
+      .subject-context h3 {
+        margin: 0 0 4px;
+        font-size: 14px;
+        font-weight: 600;
+        color: #e3e8ee;
+      }
+      .subject-context .context-intro {
+        margin: 0 0 10px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .context-grid {
+        display: grid;
+        gap: 10px;
+      }
+      .context-grid label {
+        display: grid;
+        gap: 5px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .context-grid textarea {
+        min-height: 64px;
+      }
+      #scopeKindInput {
+        min-height: 52px;
+      }
+      .context-actions {
+        margin-top: 10px;
+        display: flex;
+        justify-content: flex-end;
+      }
+      .header {
+        padding: 14px 16px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 10px;
+        align-items: center;
+      }
+      .title {
+        font-size: 18px;
+        font-weight: 600;
+      }
+      .meta {
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .status {
+        padding: 7px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 700;
+        border: 1px solid transparent;
+      }
+      .status.ready { background: #1f2b25; color: var(--ok); border-color: #335242; }
+      .status.evaluating { background: #2c271e; color: var(--warn); border-color: #5e4b2a; }
+      .status.diagnostic { background: #1e2732; color: var(--diag); border-color: #37495e; }
+      .output {
+        margin-top: 14px;
+        padding: 14px 16px;
+        min-height: 260px;
+        white-space: pre-wrap;
+        line-height: 1.45;
+        background: linear-gradient(180deg, #151922 0%, #12161d 100%);
+      }
+      .input-wrap {
+        margin-top: 14px;
+        padding: 14px 16px;
+        background: linear-gradient(180deg, #171b22 0%, #141820 100%);
+      }
+      textarea {
+        width: 100%;
+        min-height: 100px;
+        resize: vertical;
+        border: 1px solid #393f49;
+        border-radius: 10px;
+        padding: 10px;
+        background: #1b2028;
+        color: var(--ink);
+        font: inherit;
+        box-sizing: border-box;
+      }
+      textarea::placeholder { color: #818a96; }
+      textarea:focus {
+        outline: none;
+        border-color: #576375;
+        box-shadow: 0 0 0 2px rgba(141, 160, 186, 0.15);
+      }
+      .actions {
+        margin-top: 10px;
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      button {
+        border: 1px solid #3a404a;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+        background: #20252d;
+        color: #dfe3e8;
+        transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+      }
+      button:hover {
+        background: #262c36;
+        border-color: #4a5360;
+      }
+      button:active {
+        transform: translateY(1px);
+      }
+      #submitBtn {
+        background: #303844;
+        border-color: #4a5564;
+        color: #f3f5f7;
+      }
+      #submitBtn:hover { background: #384250; }
+      #stuckBtn {
+        background: #262221;
+        border-color: #4d4541;
+        color: #dfd4ca;
+      }
+      #stuckBtn:hover { background: #2f2a29; }
+      button:disabled { opacity: 0.6; cursor: not-allowed; }
+      .footer {
+        margin-top: 14px;
+        padding: 12px 16px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        font-size: 14px;
+        background: linear-gradient(180deg, #14181f 0%, #10141a 100%);
+      }
+      @media (max-width: 720px) {
+        .footer { grid-template-columns: 1fr; }
+        .identity {
+          grid-template-columns: 1fr;
+        }
+        .identity-controls {
+          justify-items: start;
+        }
+      }
+      .hint { color: var(--muted); font-size: 13px; margin-top: 8px; }
+      .hint.error { color: #e09b9b; }
+      .last-message {
+        margin-top: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #1f242c;
+        border: 1px solid #333b46;
+        color: #c8d0db;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+      .last-message strong {
+        color: #e3e8ee;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <div class="panel header">
+        <div>
+          <div class="title" id="domainName">Loading domain...</div>
+          <div class="meta">
+            Mode: <span id="activeMode">-</span> | Objective: <span id="objectiveName">-</span>
+          </div>
+        </div>
+        <div id="statusBadge" class="status ready">READY</div>
+      </div>
+
+      <div class="panel identity">
+        <div>
+          <div class="identity-title">Learner</div>
+          <div class="identity-line">
+            <strong id="userDisplayName">Not signed in</strong>
+          </div>
+          <div class="identity-line">
+            API key: <code id="userApiKeyMask">-</code>
+          </div>
+        </div>
+        <div class="identity-controls">
+          <label for="subjectSelect">Subject</label>
+          <select id="subjectSelect" aria-label="Subject selection"></select>
+          <button id="addSubjectBtn" type="button">Add Subject</button>
+          <button id="deleteSubjectBtn" type="button">Delete Subject</button>
+          <button id="switchUserBtn" type="button">Reset User</button>
+        </div>
+      </div>
+
+      <div class="panel subject-context">
+        <h3>Subject Context</h3>
+        <p class="context-intro">
+          Define scope, framing, and sources for the selected subject. This context guides tutoring behavior.
+        </p>
+        <div class="context-grid">
+          <label for="subjectDefinitionInput">
+            Definition
+            <textarea
+              id="subjectDefinitionInput"
+              placeholder="Example: Early Buddhism covers teachings and institutions from the Buddha through early schools."
+            ></textarea>
+          </label>
+          <label for="scopeKindInput">
+            Scope / Type
+            <textarea
+              id="scopeKindInput"
+              placeholder="Example: Thought and history, with emphasis on doctrinal evolution."
+            ></textarea>
+          </label>
+          <label for="sourceNotesInput">
+            Source Guidance
+            <textarea
+              id="sourceNotesInput"
+              placeholder="Example: Prioritize Pali canon, inscriptions, and academic synthesis over later legends."
+            ></textarea>
+          </label>
+          <label for="contextNotesInput">
+            Additional Notes
+            <textarea
+              id="contextNotesInput"
+              placeholder="Example: Build from early Buddhism to eastward development in China, Korea, and Japan."
+            ></textarea>
+          </label>
+        </div>
+        <div class="context-actions">
+          <button id="saveContextBtn" type="button">Save Context</button>
+        </div>
+      </div>
+
+      <div class="panel output" id="tutorOutput">Tutor output will stream here.</div>
+
+      <div class="panel input-wrap">
+        <label for="messageInput">Your response</label>
+        <textarea id="messageInput" placeholder="Write your answer or question..."></textarea>
+        <div class="actions">
+          <button id="submitBtn">Submit</button>
+          <button id="stuckBtn">I'm Stuck</button>
+        </div>
+        <div class="last-message"><strong>Last response:</strong> <span id="lastUserMessage">-</span></div>
+        <div class="hint" id="updateHint">Status: waiting for initialization.</div>
+      </div>
+
+      <div class="panel footer">
+        <div>Objective mastery: <strong id="objectiveMastery">0%</strong></div>
+        <div>Prerequisites: <strong id="prereqMastery">-</strong></div>
+        <div>Retrieval: <strong id="retrievalIndicator">-</strong></div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
