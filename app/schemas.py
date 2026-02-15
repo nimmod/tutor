@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -24,7 +25,18 @@ class SessionStateResponse(BaseModel):
     objective_mastery: float = 0.0
     prerequisite_masteries: list[float] = Field(default_factory=list)
     retrieval_indicator: str = "No due review"
+    writing_target: WritingTarget | None = None
     version: int
+
+
+class WritingTarget(BaseModel):
+    demand_level: str
+    response_type: str
+    target_length: str
+    structure: str
+    required_elements: list[str] = Field(default_factory=list)
+    prompt_hint: str = ""
+    rationale: str = ""
 
 
 class BootstrapResponse(BaseModel):
@@ -96,6 +108,36 @@ class RegisterUserResponse(BaseModel):
     api_key: str
 
 
+class AuthUserResponse(BaseModel):
+    user_id: UUID
+    display_name: str
+
+
+AgeBand = Literal["child", "teen", "adult"]
+AbilityLevel = Literal["foundational", "intermediate", "advanced"]
+WritingFluency = Literal["emerging", "developing", "proficient", "advanced"]
+
+
+class LearnerProfile(BaseModel):
+    age_band: AgeBand = "adult"
+    ability_level: AbilityLevel = "intermediate"
+    writing_fluency: WritingFluency = "developing"
+    cognitive_style: str = Field(default="mixed", min_length=1, max_length=4000)
+
+
+class LearnerProfileResponse(BaseModel):
+    session_id: UUID
+    domain_id: UUID
+    profile: LearnerProfile
+
+
+class UpdateLearnerProfileRequest(BaseModel):
+    age_band: AgeBand | None = None
+    ability_level: AbilityLevel | None = None
+    writing_fluency: WritingFluency | None = None
+    cognitive_style: str | None = Field(default=None, min_length=1, max_length=4000)
+
+
 class DialogueTurn(BaseModel):
     role: str
     content: str
@@ -103,13 +145,22 @@ class DialogueTurn(BaseModel):
 
 class TurnBrief(BaseModel):
     age_band: str
+    ability_level: str = "intermediate"
+    writing_fluency: str = "developing"
+    cognitive_style: str = "mixed"
     current_objective: UUID | None
     active_mode: str
     subject_context: str | None = None
     mastery_snapshot: dict[str, float]
+    recent_outcomes: list[str] = Field(default_factory=list)
+    recent_format_scores: list[float] = Field(default_factory=list)
+    recent_confidence_scores: list[float] = Field(default_factory=list)
+    low_stamina_recent: bool = False
     recent_errors: list[str]
     scaffolding_level: int
     fatigue_level: float
+    demand_level: str = "L2"
+    response_contract: dict[str, Any] | None = None
     recent_dialogue: list[DialogueTurn]
 
 
@@ -118,6 +169,15 @@ class EvaluationResult(BaseModel):
     outcome: str
     error_type: str | None
     suggested_next_action: str
+    correctness_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    format_adherence_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    completeness_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    structure_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    reasoning_clarity_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    evidence_use_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    confidence_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    low_stamina_guardrail: bool = False
+    downshift_recommended: bool = False
     scored_at: datetime
 
 
@@ -136,3 +196,24 @@ class AdminHealthResponse(BaseModel):
     llm_ok: bool
     llm_provider: str
     llm_detail: str
+
+
+class ModeTurnMetrics(BaseModel):
+    mode: str
+    turns: int
+    success_count: int
+    partial_count: int
+    fail_count: int
+    success_rate: float = 0.0
+    avg_learner_chars: float = 0.0
+    avg_tutor_chars: float = 0.0
+    avg_retry_count: float = 0.0
+
+
+class TurnMetricsResponse(BaseModel):
+    since_hours: int
+    turns: int
+    fatigue_turns: int
+    avg_learner_chars: float = 0.0
+    avg_tutor_chars: float = 0.0
+    by_mode: list[ModeTurnMetrics] = Field(default_factory=list)

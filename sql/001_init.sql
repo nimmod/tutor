@@ -76,15 +76,27 @@ CREATE TABLE IF NOT EXISTS domains (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS tracks (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    description TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (domain_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS concepts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     domain_id UUID NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    track_id UUID REFERENCES tracks(id) ON DELETE SET NULL,
     name TEXT NOT NULL,
     difficulty INT NOT NULL DEFAULT 1,
     abstraction_level INT NOT NULL DEFAULT 1,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE concepts
+    ADD COLUMN IF NOT EXISTS track_id UUID REFERENCES tracks(id) ON DELETE SET NULL;
 
 CREATE TABLE IF NOT EXISTS concept_edges (
     parent_id UUID NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
@@ -123,13 +135,67 @@ CREATE TABLE IF NOT EXISTS attempts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     concept_id UUID NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+    session_id UUID REFERENCES session_state(session_id) ON DELETE CASCADE,
     mode TEXT NOT NULL,
     outcome TEXT NOT NULL CHECK (outcome IN ('SUCCESS', 'PARTIAL', 'FAIL')),
     error_type TEXT,
+    correctness_score FLOAT NOT NULL DEFAULT 0.5,
+    format_adherence_score FLOAT NOT NULL DEFAULT 0.5,
+    completeness_score FLOAT NOT NULL DEFAULT 0.5,
+    structure_score FLOAT NOT NULL DEFAULT 0.5,
+    reasoning_clarity_score FLOAT NOT NULL DEFAULT 0.5,
+    evidence_use_score FLOAT NOT NULL DEFAULT 0.5,
+    confidence_score FLOAT NOT NULL DEFAULT 0.5,
+    low_stamina_guardrail BOOLEAN NOT NULL DEFAULT FALSE,
+    downshift_recommended BOOLEAN NOT NULL DEFAULT FALSE,
+    age_band_snapshot TEXT,
+    ability_level_snapshot TEXT,
+    writing_fluency_snapshot TEXT,
+    cognitive_style_snapshot TEXT,
     scaffolding_level INT NOT NULL DEFAULT 0,
     latency_ms INT,
+    learner_message_chars INT,
+    tutor_response_chars INT,
+    fatigue_signal BOOLEAN NOT NULL DEFAULT FALSE,
+    retry_count INT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS session_id UUID REFERENCES session_state(session_id) ON DELETE CASCADE;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS correctness_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS format_adherence_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS completeness_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS structure_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS reasoning_clarity_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS evidence_use_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS confidence_score FLOAT NOT NULL DEFAULT 0.5;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS low_stamina_guardrail BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS downshift_recommended BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS age_band_snapshot TEXT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS ability_level_snapshot TEXT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS writing_fluency_snapshot TEXT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS cognitive_style_snapshot TEXT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS learner_message_chars INT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS tutor_response_chars INT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS fatigue_signal BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS retrieval_queue (
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -236,7 +302,10 @@ CREATE INDEX IF NOT EXISTS idx_subject_progress_user ON learner_subject_progress
 CREATE INDEX IF NOT EXISTS idx_subject_user_context_subject ON subject_user_context(subject_id);
 
 CREATE INDEX IF NOT EXISTS idx_session_state_user_domain ON session_state(user_id, domain_id);
+CREATE INDEX IF NOT EXISTS idx_tracks_domain ON tracks(domain_id);
+CREATE INDEX IF NOT EXISTS idx_concepts_track ON concepts(track_id);
 CREATE INDEX IF NOT EXISTS idx_users_api_key ON users(api_key);
 CREATE INDEX IF NOT EXISTS idx_attempts_user_created ON attempts(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attempts_session_created ON attempts(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_retrieval_due ON retrieval_queue(user_id, due_at);
 CREATE INDEX IF NOT EXISTS idx_dialogue_session_created ON dialogue_turns(session_id, created_at DESC);

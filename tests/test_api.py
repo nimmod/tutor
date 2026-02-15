@@ -11,7 +11,7 @@ from app.config import Settings
 from app.llm import StubLLMService
 from app.lock import SessionTurnLock
 from app.main import app, events
-from app.schemas import TurnBrief
+from app.schemas import SessionStateResponse, TurnBrief
 from app.sse import SSEBroker
 from app import main
 
@@ -116,7 +116,7 @@ def test_submit_streams_expected_events(configured_app, monkeypatch) -> None:
     async def fake_set_session_status(_pool, _session_id, _status):
         return None
 
-    async def fake_apply_background_updates(**_kwargs):
+    async def fake_apply_background_updates(*_args, **_kwargs):
         return None
 
     monkeypatch.setattr(main.store, "fetch_session", fake_fetch_session)
@@ -470,6 +470,130 @@ def test_delete_subject_requires_api_key(configured_app) -> None:
     assert response.status_code == 401
 
 
+def test_get_profile_success(configured_app, monkeypatch) -> None:
+    session_id = UUID("00000000-0000-0000-0000-000000000801")
+    domain_id = UUID("00000000-0000-0000-0000-000000000901")
+
+    async def fake_fetch_learner_profile(_pool, user_id, session_id):
+        assert user_id == TEST_USER_ID
+        assert session_id == UUID("00000000-0000-0000-0000-000000000801")
+        return {
+            "session_id": session_id,
+            "domain_id": domain_id,
+            "profile": {
+                "age_band": "adult",
+                "ability_level": "intermediate",
+                "writing_fluency": "developing",
+                "cognitive_style": "mixed",
+            },
+        }
+
+    monkeypatch.setattr(main.store, "fetch_learner_profile", fake_fetch_learner_profile)
+
+    with TestClient(configured_app) as client:
+        response = client.get(
+            f"/profile?session_id={session_id}",
+            headers={"x-api-key": TEST_API_KEY},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["session_id"] == str(session_id)
+    assert payload["domain_id"] == str(domain_id)
+    assert payload["profile"]["ability_level"] == "intermediate"
+
+
+def test_get_profile_returns_404(configured_app, monkeypatch) -> None:
+    async def fake_fetch_learner_profile(_pool, user_id, session_id):
+        raise ValueError("Session not found")
+
+    monkeypatch.setattr(main.store, "fetch_learner_profile", fake_fetch_learner_profile)
+
+    with TestClient(configured_app) as client:
+        response = client.get(
+            f"/profile?session_id={uuid4()}",
+            headers={"x-api-key": TEST_API_KEY},
+        )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Session not found"
+
+
+def test_get_profile_requires_api_key(configured_app) -> None:
+    with TestClient(configured_app) as client:
+        response = client.get(f"/profile?session_id={uuid4()}")
+    assert response.status_code == 401
+
+
+def test_patch_profile_success(configured_app, monkeypatch) -> None:
+    session_id = UUID("00000000-0000-0000-0000-000000000802")
+    domain_id = UUID("00000000-0000-0000-0000-000000000902")
+
+    async def fake_update_learner_profile(
+        _pool,
+        user_id,
+        session_id,
+        age_band=None,
+        ability_level=None,
+        writing_fluency=None,
+        cognitive_style=None,
+    ):
+        assert user_id == TEST_USER_ID
+        assert age_band == "teen"
+        assert ability_level == "advanced"
+        assert writing_fluency == "proficient"
+        assert cognitive_style == "story-first learner"
+        return {
+            "session_id": session_id,
+            "domain_id": domain_id,
+            "profile": {
+                "age_band": age_band,
+                "ability_level": ability_level,
+                "writing_fluency": writing_fluency,
+                "cognitive_style": cognitive_style,
+            },
+        }
+
+    monkeypatch.setattr(main.store, "update_learner_profile", fake_update_learner_profile)
+
+    with TestClient(configured_app) as client:
+        response = client.patch(
+            f"/profile?session_id={session_id}",
+            headers={"x-api-key": TEST_API_KEY},
+            json={
+                "age_band": "teen",
+                "ability_level": "advanced",
+                "writing_fluency": "proficient",
+                "cognitive_style": "story-first learner",
+            },
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["session_id"] == str(session_id)
+    assert payload["domain_id"] == str(domain_id)
+    assert payload["profile"]["age_band"] == "teen"
+
+
+def test_patch_profile_requires_api_key(configured_app) -> None:
+    with TestClient(configured_app) as client:
+        response = client.patch(
+            f"/profile?session_id={uuid4()}",
+            json={"age_band": "adult"},
+        )
+    assert response.status_code == 401
+
+
+def test_patch_profile_rejects_invalid_enum(configured_app) -> None:
+    with TestClient(configured_app) as client:
+        response = client.patch(
+            f"/profile?session_id={uuid4()}",
+            headers={"x-api-key": TEST_API_KEY},
+            json={"ability_level": "guru"},
+        )
+    assert response.status_code == 422
+
+
 def test_session_state_denies_non_owner(configured_app, monkeypatch) -> None:
     session_id = uuid4()
 
@@ -484,6 +608,62 @@ def test_session_state_denies_non_owner(configured_app, monkeypatch) -> None:
             headers={"x-api-key": TEST_API_KEY},
         )
     assert response.status_code == 404
+
+
+def test_session_state_includes_writing_target(configured_app, monkeypatch) -> None:
+    session_id = uuid4()
+    domain_id = UUID("10000000-0000-0000-0000-000000000004")
+    objective_id = UUID("10000000-0000-0000-0000-000000000005")
+
+    async def fake_fetch_session(_conn, _session_id):
+        return {"user_id": TEST_USER_ID, "active_mode": "CONCEPTUAL"}
+
+    async def fake_fetch_state_response(_pool, _session_id):
+        return SessionStateResponse(
+            session_id=session_id,
+            user_id=TEST_USER_ID,
+            domain_id=domain_id,
+            domain_name="General Reasoning",
+            status="READY",
+            active_mode="CONCEPTUAL",
+            objective_concept_id=objective_id,
+            objective_concept_name="Inference",
+            objective_mastery=0.5,
+            prerequisite_masteries=[0.4],
+            retrieval_indicator="No due review",
+            version=3,
+        )
+
+    async def fake_build_turn_brief(_pool, _session_id, fatigue_signal):
+        return TurnBrief(
+            age_band="adult",
+            ability_level="intermediate",
+            writing_fluency="developing",
+            cognitive_style="mixed",
+            current_objective=objective_id,
+            active_mode="CONCEPTUAL",
+            mastery_snapshot={str(objective_id): 0.5},
+            recent_outcomes=["PARTIAL", "SUCCESS"],
+            recent_errors=[],
+            scaffolding_level=1,
+            fatigue_level=0.2,
+            recent_dialogue=[],
+        )
+
+    monkeypatch.setattr(main.store, "fetch_session", fake_fetch_session)
+    monkeypatch.setattr(main.store, "fetch_state_response", fake_fetch_state_response)
+    monkeypatch.setattr(main.store, "build_turn_brief", fake_build_turn_brief)
+
+    with TestClient(configured_app) as client:
+        response = client.get(
+            f"/session/{session_id}/state",
+            headers={"x-api-key": TEST_API_KEY},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["writing_target"]["demand_level"] in {"L1", "L2", "L3", "L4"}
+    assert payload["writing_target"]["response_type"]
 
 
 def test_admin_recover_rejects_without_token(configured_app) -> None:
@@ -509,6 +689,24 @@ def test_auth_register_returns_api_key(configured_app, monkeypatch) -> None:
         "display_name": "Alice",
         "api_key": "new-key",
     }
+
+
+def test_auth_me_returns_user(configured_app) -> None:
+    with TestClient(configured_app) as client:
+        response = client.get("/auth/me", headers={"x-api-key": TEST_API_KEY})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "user_id": str(TEST_USER_ID),
+        "display_name": "Test User",
+    }
+
+
+def test_auth_me_requires_api_key(configured_app) -> None:
+    with TestClient(configured_app) as client:
+        response = client.get("/auth/me")
+
+    assert response.status_code == 401
 
 
 def test_admin_recover_calls_store(configured_app, monkeypatch) -> None:
@@ -543,6 +741,56 @@ def test_admin_recover_returns_503_when_not_configured(configured_app) -> None:
 
     assert response.status_code == 503
     assert response.json()["detail"] == "ADMIN_TOKEN is not configured"
+
+
+def test_admin_turn_metrics_rejects_without_token(configured_app) -> None:
+    with TestClient(configured_app) as client:
+        response = client.get("/admin/metrics/turns")
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Invalid admin token"
+
+
+def test_admin_turn_metrics_calls_store(configured_app, monkeypatch) -> None:
+    called: dict[str, object] = {}
+
+    async def fake_fetch_turn_metrics_summary(_pool, since_hours: int = 168):
+        called["since_hours"] = since_hours
+        return {
+            "since_hours": since_hours,
+            "turns": 12,
+            "fatigue_turns": 3,
+            "avg_learner_chars": 34.5,
+            "avg_tutor_chars": 212.0,
+            "by_mode": [
+                {
+                    "mode": "FACTUAL",
+                    "turns": 7,
+                    "success_count": 4,
+                    "partial_count": 2,
+                    "fail_count": 1,
+                    "success_rate": 0.5714,
+                    "avg_learner_chars": 30.0,
+                    "avg_tutor_chars": 200.0,
+                    "avg_retry_count": 1.2,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(main.store, "fetch_turn_metrics_summary", fake_fetch_turn_metrics_summary)
+
+    with TestClient(configured_app) as client:
+        response = client.get(
+            "/admin/metrics/turns?since_hours=72",
+            headers={"x-admin-token": "test-admin"},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert called["since_hours"] == 72
+    assert payload["since_hours"] == 72
+    assert payload["turns"] == 12
+    assert payload["by_mode"][0]["mode"] == "FACTUAL"
 
 
 def test_admin_health_rejects_without_token(configured_app) -> None:

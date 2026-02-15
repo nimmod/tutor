@@ -14,6 +14,7 @@ let selectedSubject = localStorage.getItem(STORAGE_SUBJECT);
 let lastUserMessage = localStorage.getItem(STORAGE_LAST_MESSAGE) || "";
 let subjectCatalog = [];
 let bootstrapTutorMessage = null;
+let profileLoaded = false;
 
 const statusBadge = document.getElementById("statusBadge");
 const domainNameEl = document.getElementById("domainName");
@@ -30,6 +31,10 @@ const updateHint = document.getElementById("updateHint");
 const lastUserMessageEl = document.getElementById("lastUserMessage");
 const userDisplayNameEl = document.getElementById("userDisplayName");
 const userApiKeyMaskEl = document.getElementById("userApiKeyMask");
+const userNameInput = document.getElementById("userNameInput");
+const userApiKeyInput = document.getElementById("userApiKeyInput");
+const createUserBtn = document.getElementById("createUserBtn");
+const useApiKeyBtn = document.getElementById("useApiKeyBtn");
 const subjectSelect = document.getElementById("subjectSelect");
 const addSubjectBtn = document.getElementById("addSubjectBtn");
 const deleteSubjectBtn = document.getElementById("deleteSubjectBtn");
@@ -39,6 +44,16 @@ const scopeKindInput = document.getElementById("scopeKindInput");
 const sourceNotesInput = document.getElementById("sourceNotesInput");
 const contextNotesInput = document.getElementById("contextNotesInput");
 const saveContextBtn = document.getElementById("saveContextBtn");
+const ageBandSelect = document.getElementById("ageBandSelect");
+const abilityLevelSelect = document.getElementById("abilityLevelSelect");
+const writingFluencySelect = document.getElementById("writingFluencySelect");
+const cognitiveStyleInput = document.getElementById("cognitiveStyleSelect");
+const saveProfileBtn = document.getElementById("saveProfileBtn");
+const targetLevelEl = document.getElementById("targetLevel");
+const targetShapeEl = document.getElementById("targetShape");
+const targetStructureEl = document.getElementById("targetStructure");
+const targetElementsEl = document.getElementById("targetElements");
+const targetRationaleEl = document.getElementById("targetRationale");
 
 function authHeaders(extra = {}) {
   const headers = { ...extra };
@@ -81,6 +96,10 @@ function maskApiKey(key) {
 function renderIdentity() {
   userDisplayNameEl.textContent = userDisplayName || "Not signed in";
   userApiKeyMaskEl.textContent = maskApiKey(apiKey);
+  if (userDisplayName) {
+    userNameInput.value = userDisplayName;
+  }
+  userApiKeyInput.value = apiKey || "";
 }
 
 function clearIdentity() {
@@ -93,10 +112,28 @@ function clearIdentity() {
   renderIdentity();
 }
 
+function setIdentityControlsDisabled(disabled) {
+  userNameInput.disabled = disabled;
+  userApiKeyInput.disabled = disabled;
+  createUserBtn.disabled = disabled;
+  useApiKeyBtn.disabled = disabled;
+  switchUserBtn.disabled = disabled;
+}
+
 function persistIdentity(payload) {
   apiKey = payload.api_key;
   userId = payload.user_id;
   userDisplayName = payload.display_name;
+  localStorage.setItem(STORAGE_API_KEY, apiKey);
+  localStorage.setItem(STORAGE_USER_ID, userId);
+  localStorage.setItem(STORAGE_DISPLAY_NAME, userDisplayName);
+  renderIdentity();
+}
+
+function persistIdentityFromAuth(user, key) {
+  apiKey = key;
+  userId = user.user_id;
+  userDisplayName = user.display_name;
   localStorage.setItem(STORAGE_API_KEY, apiKey);
   localStorage.setItem(STORAGE_USER_ID, userId);
   localStorage.setItem(STORAGE_DISPLAY_NAME, userDisplayName);
@@ -117,7 +154,7 @@ async function readErrorDetail(response, fallback) {
 
 async function describeHttpFailure(response, fallback) {
   if (response.status === 401) {
-    return "Authentication failed (401). Reset user to register a fresh learner identity.";
+    return "Authentication failed (401). Use Create User or Load User with a valid API key.";
   }
   if (response.status === 404) {
     return "Session not found (404) for this learner. Reset user to create a new session.";
@@ -159,6 +196,101 @@ function fmtPct(value) {
   return `${Math.round((Number(value) || 0) * 100)}%`;
 }
 
+function setSelectValueSafe(selectEl, value, fallback) {
+  const allValues = Array.from(selectEl.options).map((option) => option.value);
+  selectEl.value = allValues.includes(value) ? value : fallback;
+}
+
+function setProfileControlsDisabled(disabled) {
+  ageBandSelect.disabled = disabled;
+  abilityLevelSelect.disabled = disabled;
+  writingFluencySelect.disabled = disabled;
+  cognitiveStyleInput.disabled = disabled;
+  saveProfileBtn.disabled = disabled;
+}
+
+function renderWritingTarget(target) {
+  if (!target) {
+    targetLevelEl.textContent = "-";
+    targetShapeEl.textContent = "Waiting for session guidance...";
+    targetStructureEl.textContent = "-";
+    targetElementsEl.innerHTML = "";
+    targetRationaleEl.textContent = "-";
+    return;
+  }
+
+  targetLevelEl.textContent = target.demand_level || "-";
+  const shapeParts = [target.response_type, target.target_length].filter(Boolean);
+  targetShapeEl.textContent = shapeParts.length ? shapeParts.join(" | ") : "No target provided.";
+  targetStructureEl.textContent = target.structure || "-";
+
+  targetElementsEl.innerHTML = "";
+  const requiredElements = Array.isArray(target.required_elements) ? target.required_elements : [];
+  for (const item of requiredElements) {
+    const li = document.createElement("li");
+    li.textContent = item;
+    targetElementsEl.append(li);
+  }
+  if (!requiredElements.length && target.prompt_hint) {
+    const li = document.createElement("li");
+    li.textContent = target.prompt_hint;
+    targetElementsEl.append(li);
+  }
+  targetRationaleEl.textContent = target.rationale || "Target selected from current mode and progress.";
+}
+
+async function loadProfile() {
+  if (!sessionId) return;
+  const response = await fetch(`/profile?session_id=${sessionId}`, { headers: authHeaders() });
+  if (!response.ok) {
+    const message = await describeHttpFailure(response, "Could not load learner profile.");
+    throw new Error(message);
+  }
+
+  const payload = await response.json();
+  const profile = payload && payload.profile ? payload.profile : {};
+  setSelectValueSafe(ageBandSelect, profile.age_band, "adult");
+  setSelectValueSafe(abilityLevelSelect, profile.ability_level, "intermediate");
+  setSelectValueSafe(writingFluencySelect, profile.writing_fluency, "developing");
+  cognitiveStyleInput.value =
+    typeof profile.cognitive_style === "string" && profile.cognitive_style.trim()
+      ? profile.cognitive_style.trim()
+      : "mixed";
+  profileLoaded = true;
+}
+
+async function saveProfile() {
+  if (!sessionId) {
+    setHint("Session is not initialized yet.", true);
+    return;
+  }
+  const payload = {
+    age_band: ageBandSelect.value,
+    ability_level: abilityLevelSelect.value,
+    writing_fluency: writingFluencySelect.value,
+    cognitive_style: cognitiveStyleInput.value.trim() || "mixed"
+  };
+
+  setProfileControlsDisabled(true);
+  try {
+    const response = await fetch(`/profile?session_id=${sessionId}`, {
+      method: "PATCH",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload)
+    });
+    if (!response.ok) {
+      const message = await describeHttpFailure(response, "Could not save learner profile.");
+      throw new Error(message);
+    }
+    await refreshState();
+    setHint("Learner profile saved.");
+  } catch (error) {
+    setHint(error.message || "Could not save learner profile.", true);
+  } finally {
+    setProfileControlsDisabled(false);
+  }
+}
+
 async function refreshState() {
   if (!sessionId) return;
   try {
@@ -177,6 +309,7 @@ async function refreshState() {
     const prereqs = (state.prerequisite_masteries || []).map(fmtPct);
     prereqMasteryEl.textContent = prereqs.length ? prereqs.join(" / ") : "-";
     retrievalIndicatorEl.textContent = state.retrieval_indicator;
+    renderWritingTarget(state.writing_target || null);
     setStatus(state.status);
     setHint(`Session version: ${state.version}`);
   } catch (_) {
@@ -266,7 +399,16 @@ function parseSseBlock(block) {
     if (line.startsWith("event:")) {
       eventType = line.slice(6).trim();
     } else if (line.startsWith("data:")) {
-      data += line.slice(5).trim();
+      // Preserve payload whitespace across chunk boundaries.
+      // SSE framing uses `data: `, so remove only the framing separator space.
+      let piece = line.slice(5);
+      if (piece.startsWith(" ")) {
+        piece = piece.slice(1);
+      }
+      if (data) {
+        data += "\n";
+      }
+      data += piece;
     }
   }
 
@@ -354,23 +496,34 @@ async function registerIdentity(displayName) {
   persistIdentity(payload);
 }
 
+async function fetchCurrentUser() {
+  const response = await fetch("/auth/me", { headers: authHeaders() });
+  if (!response.ok) {
+    const message = await describeHttpFailure(response, "Could not load learner identity.");
+    throw new Error(message);
+  }
+  return response.json();
+}
+
 async function ensureIdentity() {
   renderIdentity();
   if (apiKey) {
-    return;
+    try {
+      const user = await fetchCurrentUser();
+      persistIdentityFromAuth(user, apiKey);
+      return;
+    } catch (_) {
+      clearIdentity();
+      setHint("Stored API key was invalid. Create a new user or load an existing API key.", true);
+    }
   }
-  await registerIdentity("Browser Learner");
+  const suggestedName = userNameInput.value.trim() || "Browser Learner";
+  await registerIdentity(suggestedName);
   setHint(`Registered learner: ${userDisplayName}.`);
 }
 
 async function loadSubjects() {
   const response = await fetch("/subjects", { headers: authHeaders() });
-  if (response.status === 401) {
-    clearIdentity();
-    setHint("Stored API key was invalid. Registering a new learner...", true);
-    await registerIdentity("Browser Learner");
-    return loadSubjects();
-  }
   if (!response.ok) {
     const message = await describeHttpFailure(response, "Could not load subjects.");
     throw new Error(message);
@@ -418,13 +571,6 @@ async function bootstrapSession(subject = selectedSubject) {
     body: JSON.stringify(requestPayload)
   });
 
-  if (response.status === 401) {
-    clearIdentity();
-    setHint("Stored API key was invalid. Registering a new learner...", true);
-    await registerIdentity("Browser Learner");
-    return bootstrapSession(subject);
-  }
-
   if (!response.ok) {
     const message = await describeHttpFailure(response, "Bootstrap failed.");
     throw new Error(message);
@@ -454,23 +600,108 @@ async function activateSubject(subject) {
   renderSubjectContext();
   updateSubjectActionButtons();
   bootstrapTutorMessage = null;
+  profileLoaded = false;
   connectEvents();
   await refreshState();
+  await loadProfile();
+  setProfileControlsDisabled(false);
   messageInput.focus();
 }
 
-async function resetUser() {
-  const suggested = userDisplayName || "Browser Learner";
-  const nextDisplayName = window.prompt("New learner name", suggested);
-  if (nextDisplayName === null) {
-    return;
-  }
+async function initializeForCurrentIdentity() {
+  await loadSubjects();
+  await activateSubject(selectedSubject || subjectSelect.value);
+}
 
-  switchUserBtn.disabled = true;
+async function createUserFromInput() {
+  const displayName = userNameInput.value.trim() || "Browser Learner";
+  setIdentityControlsDisabled(true);
   subjectSelect.disabled = true;
   addSubjectBtn.disabled = true;
   deleteSubjectBtn.disabled = true;
   saveContextBtn.disabled = true;
+  setProfileControlsDisabled(true);
+  try {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    sessionId = null;
+    resetOutput();
+    clearIdentity();
+    persistLastUserMessage("");
+    await registerIdentity(displayName);
+    await initializeForCurrentIdentity();
+    setHint(`Created and loaded learner: ${userDisplayName}.`);
+  } catch (error) {
+    setHint(error.message || "Could not create learner.", true);
+  } finally {
+    setIdentityControlsDisabled(false);
+    subjectSelect.disabled = false;
+    addSubjectBtn.disabled = false;
+    updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
+  }
+}
+
+async function loadUserFromApiKey() {
+  const nextApiKey = userApiKeyInput.value.trim();
+  if (!nextApiKey) {
+    setHint("Paste an API key to load an existing learner.", true);
+    return;
+  }
+
+  const previous = { apiKey, userId, userDisplayName };
+  setIdentityControlsDisabled(true);
+  subjectSelect.disabled = true;
+  addSubjectBtn.disabled = true;
+  deleteSubjectBtn.disabled = true;
+  saveContextBtn.disabled = true;
+  setProfileControlsDisabled(true);
+  try {
+    apiKey = nextApiKey;
+    localStorage.setItem(STORAGE_API_KEY, nextApiKey);
+    const user = await fetchCurrentUser();
+    persistIdentityFromAuth(user, nextApiKey);
+    await initializeForCurrentIdentity();
+    setHint(`Loaded learner: ${userDisplayName}.`);
+  } catch (error) {
+    apiKey = previous.apiKey;
+    userId = previous.userId;
+    userDisplayName = previous.userDisplayName;
+    if (apiKey) {
+      localStorage.setItem(STORAGE_API_KEY, apiKey);
+    } else {
+      localStorage.removeItem(STORAGE_API_KEY);
+    }
+    if (userId) {
+      localStorage.setItem(STORAGE_USER_ID, userId);
+    } else {
+      localStorage.removeItem(STORAGE_USER_ID);
+    }
+    if (userDisplayName) {
+      localStorage.setItem(STORAGE_DISPLAY_NAME, userDisplayName);
+    } else {
+      localStorage.removeItem(STORAGE_DISPLAY_NAME);
+    }
+    renderIdentity();
+    setHint(error.message || "Could not load learner with that API key.", true);
+  } finally {
+    setIdentityControlsDisabled(false);
+    subjectSelect.disabled = false;
+    addSubjectBtn.disabled = false;
+    updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
+  }
+}
+
+async function resetUser() {
+  setIdentityControlsDisabled(true);
+  subjectSelect.disabled = true;
+  addSubjectBtn.disabled = true;
+  deleteSubjectBtn.disabled = true;
+  saveContextBtn.disabled = true;
+  setProfileControlsDisabled(true);
   try {
     if (eventSource) {
       eventSource.close();
@@ -481,16 +712,18 @@ async function resetUser() {
 
     clearIdentity();
     persistLastUserMessage("");
-    await registerIdentity(nextDisplayName.trim() || "Browser Learner");
-    await activateSubject(selectedSubject || subjectSelect.value);
+    const nextDisplayName = userNameInput.value.trim() || "Browser Learner";
+    await registerIdentity(nextDisplayName);
+    await initializeForCurrentIdentity();
     setHint(`Reset complete. Active learner: ${userDisplayName}.`);
   } catch (error) {
     setHint(error.message || "Could not reset learner identity.", true);
   } finally {
-    switchUserBtn.disabled = false;
+    setIdentityControlsDisabled(false);
     subjectSelect.disabled = false;
     addSubjectBtn.disabled = false;
     updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
   }
 }
 
@@ -501,10 +734,11 @@ async function switchSubject() {
   }
 
   subjectSelect.disabled = true;
-  switchUserBtn.disabled = true;
+  setIdentityControlsDisabled(true);
   addSubjectBtn.disabled = true;
   deleteSubjectBtn.disabled = true;
   saveContextBtn.disabled = true;
+  setProfileControlsDisabled(true);
   try {
     await activateSubject(subject);
     setHint(`Subject changed to ${subject}.`);
@@ -513,9 +747,10 @@ async function switchSubject() {
     setHint(error.message || "Could not switch subject.", true);
   } finally {
     subjectSelect.disabled = false;
-    switchUserBtn.disabled = false;
+    setIdentityControlsDisabled(false);
     addSubjectBtn.disabled = false;
     updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
   }
 }
 
@@ -551,9 +786,10 @@ async function addSubject() {
 
   addSubjectBtn.disabled = true;
   subjectSelect.disabled = true;
-  switchUserBtn.disabled = true;
+  setIdentityControlsDisabled(true);
   deleteSubjectBtn.disabled = true;
   saveContextBtn.disabled = true;
+  setProfileControlsDisabled(true);
   try {
     const response = await fetch("/subjects", {
       method: "POST",
@@ -583,8 +819,9 @@ async function addSubject() {
   } finally {
     addSubjectBtn.disabled = false;
     subjectSelect.disabled = false;
-    switchUserBtn.disabled = false;
+    setIdentityControlsDisabled(false);
     updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
   }
 }
 
@@ -609,8 +846,9 @@ async function deleteSubject() {
   addSubjectBtn.disabled = true;
   deleteSubjectBtn.disabled = true;
   subjectSelect.disabled = true;
-  switchUserBtn.disabled = true;
+  setIdentityControlsDisabled(true);
   saveContextBtn.disabled = true;
+  setProfileControlsDisabled(true);
   try {
     const response = await fetch(`/subjects/${encodeURIComponent(subject.subject_id)}`, {
       method: "DELETE",
@@ -637,8 +875,9 @@ async function deleteSubject() {
   } finally {
     addSubjectBtn.disabled = false;
     subjectSelect.disabled = false;
-    switchUserBtn.disabled = false;
+    setIdentityControlsDisabled(false);
     updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
   }
 }
 
@@ -654,7 +893,8 @@ async function saveSubjectContext() {
   addSubjectBtn.disabled = true;
   deleteSubjectBtn.disabled = true;
   subjectSelect.disabled = true;
-  switchUserBtn.disabled = true;
+  setIdentityControlsDisabled(true);
+  setProfileControlsDisabled(true);
   try {
     const response = await fetch(`/subjects/${encodeURIComponent(subject.subject_id)}/context`, {
       method: "PATCH",
@@ -674,14 +914,33 @@ async function saveSubjectContext() {
   } finally {
     addSubjectBtn.disabled = false;
     subjectSelect.disabled = false;
-    switchUserBtn.disabled = false;
+    setIdentityControlsDisabled(false);
     updateSubjectActionButtons();
+    setProfileControlsDisabled(false);
   }
 }
 
 submitBtn.addEventListener("click", () => submit(null));
 stuckBtn.addEventListener("click", () => submit("FATIGUE"));
+createUserBtn.addEventListener("click", () => {
+  void createUserFromInput();
+});
+useApiKeyBtn.addEventListener("click", () => {
+  void loadUserFromApiKey();
+});
 switchUserBtn.addEventListener("click", resetUser);
+userNameInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void createUserFromInput();
+  }
+});
+userApiKeyInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void loadUserFromApiKey();
+  }
+});
 addSubjectBtn.addEventListener("click", () => {
   void addSubject();
 });
@@ -691,6 +950,21 @@ deleteSubjectBtn.addEventListener("click", () => {
 saveContextBtn.addEventListener("click", () => {
   void saveSubjectContext();
 });
+saveProfileBtn.addEventListener("click", () => {
+  void saveProfile();
+});
+for (const profileSelect of [
+  ageBandSelect,
+  abilityLevelSelect,
+  writingFluencySelect,
+  cognitiveStyleInput
+]) {
+  profileSelect.addEventListener("input", () => {
+    if (profileLoaded) {
+      setHint("Profile changed. Click Save Profile to apply.");
+    }
+  });
+}
 subjectSelect.addEventListener("change", () => {
   renderSubjectContext();
   updateSubjectActionButtons();
@@ -705,11 +979,16 @@ messageInput.addEventListener("keydown", (event) => {
 
 (async function init() {
   try {
+    setIdentityControlsDisabled(true);
+    setProfileControlsDisabled(true);
     renderLastUserMessage();
+    renderWritingTarget(null);
     await ensureIdentity();
     await loadSubjects();
     await activateSubject(selectedSubject || subjectSelect.value);
   } catch (error) {
     setHint(error.message || "Initialization failed.", true);
+  } finally {
+    setIdentityControlsDisabled(false);
   }
 })();

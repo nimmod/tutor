@@ -190,3 +190,154 @@ Only then expand to long-horizon domain continuity features.
 ---
 
 This section formally captures long-term domain work (e.g., “Buddhism over months”) as planned evolution without destabilizing V0.
+
+---
+
+# Future Notes: Adaptive Writing Demands + Learner Profiling
+
+## Problem Statement
+
+Current turn flow can converge on short Q&A patterns. We need tutor turns to request richer learner output when appropriate, with demands adapted to age, ability, and cognitive style.
+
+## Product Direction
+
+1. Tutor should vary response demands, not only ask short factual checks.
+2. Modes should imply different expected output depth and structure.
+3. Writing load should be age- and ability-calibrated.
+4. Cognitive style should influence explanation framing and task format.
+
+## Mode-Specific Output Expectations (Draft)
+
+- `DIAGNOSTIC`: short targeted checks; low writing burden.
+- `FACTUAL`: concise-to-medium explanation with specific evidence.
+- `CONCEPTUAL`: paragraph-level explanation plus analogy/example.
+- `FORMAL_REASONING`: multi-step argument/proof with explicit logic.
+- `EXPRESSION`: extended response (structured paragraph/mini-essay).
+- `COLLABORATIVE`: co-construct outline first, then fuller response.
+- `ADVERSARIAL`: critique/counterargument writing with justification.
+
+## Demand Ladder (Age + Ability)
+
+Introduce a demand level computed each turn from:
+
+- `age_band`
+- writing fluency / language proficiency
+- recent success/failure rate
+- fatigue and latency indicators
+
+Example demand outcomes:
+
+- Level 1: one sentence / one claim + one reason
+- Level 2: 2-3 sentence explanation
+- Level 3: paragraph with evidence/example
+- Level 4: multi-paragraph structured response
+
+## Learner Modeling Additions (V1+)
+
+Potential profile attributes:
+
+- writing fluency
+- reading complexity tolerance
+- attention stamina
+- working-memory load tolerance
+- preferred cognitive style (analytic, narrative, example-first, visual-first)
+- confidence/self-efficacy trend
+
+Storage options:
+
+- extend `learner_state.preferences`
+- or add dedicated `learner_profile` table
+
+## Prompt/Policy Implications
+
+Add an explicit response-shape policy before generation:
+
+- required response type (sentence/paragraph/argument/outline+draft)
+- target length band
+- success rubric visible to learner
+- scaffolding hints allowed at each demand level
+
+## Evaluation Implications
+
+Evaluator should score not just correctness, but:
+
+- completeness vs requested response shape
+- reasoning clarity
+- structure quality
+- evidence use
+
+## Rollout Strategy
+
+1. Instrument current reply lengths and completion rates by mode.
+2. Implement demand ladder + prompt contract in stub policy first.
+3. A/B test richer writing prompts with guardrails on fatigue.
+4. Expand learner profile fields once stability is verified.
+
+## Implementation Checklist (Tracked)
+
+### Milestone 0: Baseline Instrumentation
+
+- [x] Log per-turn response length (tokens/chars), mode, and outcome.
+- [x] Log fatigue events and retry counts.
+- [x] Build a basic dashboard/query for mode-by-length and success-rate trends.
+
+### Milestone 1: Learner Profile Model
+
+- [x] Define profile fields: age band, ability level, writing fluency, cognitive style.
+- [x] Add backend storage (`learner_state.preferences` extension or `learner_profile` table).
+- [x] Add API endpoints to read/update profile values safely.
+- [x] Add validation enums and defaults for new profile fields.
+
+### Milestone 2: Demand Policy Engine
+
+- [x] Implement deterministic demand policy function.
+- [x] Inputs: mode, age/ability profile, recent success/failure, fatigue.
+- [x] Outputs: demand level (`L1-L4`) and response contract (length + structure).
+- [x] Add downshift rules to prevent overload after repeated failures/fatigue.
+
+### Milestone 3: Prompt Contract Integration
+
+- [x] Inject demand contract into tutor prompt for all non-fatigue turns.
+- [x] Ensure bootstrap prompt sets a clear first writing expectation.
+- [x] Add mode-specific templates (e.g., paragraph, argument, critique).
+- [x] Surface expected response shape in tutor output language.
+
+### Milestone 4: Evaluation Upgrade
+
+- [x] Score correctness and format adherence separately.
+- [x] Add rubric dimensions: completeness, structure, reasoning clarity, evidence use.
+- [x] Feed rubric outputs back into demand policy for next-turn adaptation.
+- [x] Add safeguards for low-confidence/low-stamina learners.
+
+### Milestone 5: UI + UX
+
+- [x] Add learner profile controls in UI (age/ability/cognitive style).
+- [x] Display current writing target before each learner turn.
+- [x] Keep visible fallback path (`I'm Stuck`) to reduce demand immediately.
+- [x] Add concise rationale text: why this response format is being requested.
+
+### Milestone 6: Validation + Rollout
+
+- [x] Unit tests for policy transitions and demand-level boundaries.
+- [x] Integration tests for API + prompt contract wiring.
+- [x] E2E tests for tutor-led session start and adaptive progression.
+- [x] Phased rollout: internal -> limited cohort -> broader release.
+- [x] Post-rollout tuning review with age/ability segment metrics.
+
+### Milestone 7: Domain Track Foundation (V1 Bridge)
+
+- [x] Add `tracks` schema with per-domain uniqueness.
+- [x] Add optional `concepts.track_id` linkage.
+- [x] Ensure bootstrap creates/uses a single implicit default track.
+- [x] Add integration coverage for track assignment/backfill behavior.
+
+### Current Status Snapshot
+
+- [x] Tutor-led bootstrap prompt exists.
+- [x] Subject context capture/editing exists.
+- [x] Adaptive demand policy implemented.
+- [x] Age/ability/cognitive-style modeling baseline implemented.
+- [x] Evaluation rubric + confidence/stamina safeguards implemented.
+- [x] UI profile controls + writing target guidance implemented.
+- [x] Validation + rollout playbook implemented.
+- [x] Domain tracks foundation schema + bootstrap linkage implemented.

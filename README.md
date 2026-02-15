@@ -32,6 +32,8 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 - Users are represented in DB (`users` table) with API keys.
 - Register user:
   - `curl -X POST http://127.0.0.1:8000/auth/register -H "Content-Type: application/json" -d '{"display_name":"Alice"}'`
+- Resolve current user from API key:
+  - `curl http://127.0.0.1:8000/auth/me -H "x-api-key: <API_KEY>"`
 - Learner endpoints require `x-api-key`:
   - `GET /subjects` (available subjects with unlock/completion status)
   - `POST /subjects` (create a user-defined subject)
@@ -39,9 +41,20 @@ Deterministic FastAPI implementation of the V0 handoff docs.
   - `POST /session/bootstrap`
     - optional body: `{"subject":"Algebra Foundations"}`
   - `GET /session/{session_id}/state`
+  - `GET /profile?session_id={session_id}` (read learner profile for the active domain)
+  - `PATCH /profile?session_id={session_id}` (update `age_band`, `ability_level`, `writing_fluency`, `cognitive_style`)
+    - `cognitive_style` is a free-text brief (max 4000 chars)
   - `POST /submit`
   - `GET /events` (`api_key` query is supported for EventSource)
-- The web UI auto-registers once, stores API key in browser `localStorage`, and lets you switch subjects from a dropdown.
+- The web UI stores API key in browser `localStorage` and provides explicit identity controls:
+  - create a new user by display name
+  - load an existing user by API key
+  - reset current user identity/session
+- Plus learner/session controls:
+  - subject switching/creation/deletion + subject context editing
+  - learner profile controls (age band, ability, writing fluency, cognitive style)
+  - a live writing-target panel (`demand level`, response shape, rationale)
+  - a persistent `I'm Stuck (Downshift)` action for immediate load reduction
 
 ## Docker Stack
 
@@ -58,6 +71,7 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 - Unit/API tests (default): `make test`
 - DB integration tests (requires `DATABASE_URL` + Postgres): `make test-integration`
 - CI workflow runs both suites on push/PR: `.github/workflows/ci.yml`
+- Rollout/tuning playbook: `docs/rollout_playbook.md`
 
 ## Smoke Test
 
@@ -90,6 +104,17 @@ Deterministic FastAPI implementation of the V0 handoff docs.
   - `make health` (uses `APP_URL` and `ADMIN_TOKEN`)
   - direct call: `curl -H "x-admin-token: $ADMIN_TOKEN" "$APP_URL/admin/health"`
 
+## Admin Metrics
+
+- Turn instrumentation summary endpoint:
+  - `curl -H "x-admin-token: $ADMIN_TOKEN" "$APP_URL/admin/metrics/turns?since_hours=168"`
+- Returns:
+  - total turns and fatigue turns in the window
+  - average learner/tutor response length (chars)
+  - per-mode outcome and success-rate breakdown, including average retry count
+- Segment metrics summary:
+  - `make segment-metrics` (groups by `age_band` + `ability_level` snapshots)
+
 ## Key invariants
 
 - One active turn per session.
@@ -97,6 +122,9 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 - Foreground streams tutor response.
 - Background handles mastery/retrieval updates.
 - Input unlocks only on backend `READY` push.
+- Each turn computes a deterministic writing-demand contract (`L1-L4`) from mode + learner profile + recent outcomes + fatigue.
+- Tutor prompts surface an explicit `Expected response shape:` target and mode-specific task framing.
+- Evaluator records rubric scores per turn (correctness, format adherence, completeness, structure, reasoning clarity, evidence use, confidence) and guardrail flags for low stamina.
 
 ## LLM Adapter
 

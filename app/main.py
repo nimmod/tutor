@@ -15,16 +15,18 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from app.config import Settings, load_settings
 from app.db import Database
-from app.engine import chunk_text
+from app.engine import build_demand_contract, chunk_text
 from app.llm import LLMService, build_llm_service
 from app.lock import SessionTurnLock
 from app.schemas import (
     AdminHealthResponse,
+    AuthUserResponse,
     BootstrapRequest,
     BootstrapResponse,
     CreateSubjectRequest,
     CreateSubjectResponse,
     DeleteSubjectResponse,
+    LearnerProfileResponse,
     RegisterUserRequest,
     RegisterUserResponse,
     RecoverRequest,
@@ -32,13 +34,72 @@ from app.schemas import (
     SessionStateResponse,
     SubjectsResponse,
     SubmitRequest,
+    TurnMetricsResponse,
+    UpdateLearnerProfileRequest,
     UpdateSubjectContextRequest,
     UpdateSubjectContextResponse,
+    WritingTarget,
 )
 from app.sse import SSEBroker
 from app import store
 
 logger = logging.getLogger(__name__)
+
+
+def _with_demand_contract(turn_brief, *, selected_mode: str, fatigue_signal: bool):
+    demand_contract = build_demand_contract(
+        mode=selected_mode,
+        age_band=turn_brief.age_band,
+        ability_level=turn_brief.ability_level,
+        writing_fluency=turn_brief.writing_fluency,
+        cognitive_style=turn_brief.cognitive_style,
+        recent_outcomes=turn_brief.recent_outcomes,
+        recent_format_scores=turn_brief.recent_format_scores,
+        recent_confidence_scores=turn_brief.recent_confidence_scores,
+        low_stamina_recent=turn_brief.low_stamina_recent,
+        fatigue_signal=fatigue_signal,
+    )
+    return turn_brief.model_copy(
+        update={
+            "demand_level": demand_contract.demand_level,
+            "response_contract": {
+                "demand_level": demand_contract.demand_level,
+                "response_type": demand_contract.response_type,
+                "target_length": demand_contract.target_length,
+                "structure": demand_contract.structure,
+                "required_elements": demand_contract.required_elements,
+                "prompt_hint": demand_contract.prompt_hint,
+                "downshift_applied": demand_contract.downshift_applied,
+                "rationale": demand_contract.rationale,
+            },
+        }
+    )
+
+
+def _build_writing_target(turn_brief, *, selected_mode: str) -> WritingTarget | None:
+    enriched = _with_demand_contract(turn_brief, selected_mode=selected_mode, fatigue_signal=False)
+    contract = enriched.response_contract or {}
+    if not contract:
+        return None
+
+    rationale = (
+        "Demand is reduced right now to avoid overload based on recent signals."
+        if bool(contract.get("downshift_applied"))
+        else "Demand is calibrated from your mode, profile, and recent performance."
+    )
+    return WritingTarget(
+        demand_level=str(contract.get("demand_level", enriched.demand_level)),
+        response_type=str(contract.get("response_type", "short explanation")),
+        target_length=str(contract.get("target_length", "2-3 sentences")),
+        structure=str(contract.get("structure", "direct answer plus brief support")),
+        required_elements=[
+            str(item)
+            for item in contract.get("required_elements", [])
+            if isinstance(item, str) and item.strip()
+        ],
+        prompt_hint=str(contract.get("prompt_hint", "")).strip(),
+        rationale=rationale,
+    )
 
 
 
@@ -128,6 +189,11 @@ async def _ensure_bootstrap_tutor_message(
 
         turn_brief = await store.build_turn_brief(pool, session_id, fatigue_signal=False)
         selected_mode = turn_brief.active_mode or "DIAGNOSTIC"
+        turn_brief = _with_demand_contract(
+            turn_brief,
+            selected_mode=selected_mode,
+            fatigue_signal=False,
+        )
         response_text = await asyncio.to_thread(
             llm.generate_tutor_response,
             selected_mode,
@@ -288,7 +354,52 @@ async def session_state(
     state = await store.fetch_state_response(pool, session_id)
     if state is None:
         raise HTTPException(status_code=404, detail="Session not found")
+    try:
+        turn_brief = await store.build_turn_brief(pool, session_id, fatigue_signal=False)
+        selected_mode = turn_brief.active_mode or "FACTUAL"
+        writing_target = _build_writing_target(turn_brief, selected_mode=selected_mode)
+        if writing_target is not None:
+            return state.model_copy(update={"writing_target": writing_target})
+    except Exception:
+        logger.exception("Could not compute writing target for session %s", session_id)
     return state
+
+
+@app.get("/profile", response_model=LearnerProfileResponse)
+async def learner_profile(
+    session_id: UUID = Query(...),
+    x_api_key: str | None = Header(default=None),
+) -> LearnerProfileResponse:
+    pool = app.state.db.require_pool()
+    user = await _require_user_from_api_key(pool, x_api_key)
+    try:
+        profile = await store.fetch_learner_profile(pool, user_id=user["id"], session_id=session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return LearnerProfileResponse(**profile)
+
+
+@app.patch("/profile", response_model=LearnerProfileResponse)
+async def patch_learner_profile(
+    payload: UpdateLearnerProfileRequest,
+    session_id: UUID = Query(...),
+    x_api_key: str | None = Header(default=None),
+) -> LearnerProfileResponse:
+    pool = app.state.db.require_pool()
+    user = await _require_user_from_api_key(pool, x_api_key)
+    try:
+        profile = await store.update_learner_profile(
+            pool,
+            user_id=user["id"],
+            session_id=session_id,
+            age_band=payload.age_band,
+            ability_level=payload.ability_level,
+            writing_fluency=payload.writing_fluency,
+            cognitive_style=payload.cognitive_style,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return LearnerProfileResponse(**profile)
 
 
 @app.get("/events")
@@ -351,6 +462,18 @@ async def auth_register(payload: RegisterUserRequest) -> RegisterUserResponse:
     )
 
 
+@app.get("/auth/me", response_model=AuthUserResponse)
+async def auth_me(
+    x_api_key: str | None = Header(default=None),
+) -> AuthUserResponse:
+    pool = app.state.db.require_pool()
+    user = await _require_user_from_api_key(pool, x_api_key)
+    return AuthUserResponse(
+        user_id=user["id"],
+        display_name=user["display_name"],
+    )
+
+
 @app.get("/admin/health", response_model=AdminHealthResponse)
 async def admin_health(
     x_admin_token: str | None = Header(default=None),
@@ -391,6 +514,18 @@ async def admin_health(
     )
 
 
+@app.get("/admin/metrics/turns", response_model=TurnMetricsResponse)
+async def admin_turn_metrics(
+    since_hours: int = Query(default=168, ge=1, le=24 * 180),
+    x_admin_token: str | None = Header(default=None),
+) -> TurnMetricsResponse:
+    settings: Settings = app.state.settings
+    _require_admin_token(settings, x_admin_token)
+    pool = app.state.db.require_pool()
+    summary = await store.fetch_turn_metrics_summary(pool, since_hours=since_hours)
+    return TurnMetricsResponse(**summary)
+
+
 @app.post("/submit")
 async def submit_turn(
     payload: SubmitRequest,
@@ -424,6 +559,11 @@ async def submit_turn(
     turn_brief = await store.build_turn_brief(pool, session_id, fatigue_signal=(payload.signal == "FATIGUE"))
     intent = llm.classify_intent(payload.message, payload.signal)
     selected_mode = llm.select_mode(turn_brief, payload.message, payload.signal)
+    turn_brief = _with_demand_contract(
+        turn_brief,
+        selected_mode=selected_mode,
+        fatigue_signal=(payload.signal == "FATIGUE"),
+    )
     response_text = await asyncio.to_thread(
         llm.generate_tutor_response,
         selected_mode,
@@ -444,6 +584,8 @@ async def submit_turn(
                 intent,
                 payload.signal,
                 payload.message,
+                selected_mode,
+                turn_brief.response_contract,
             )
             await store.apply_background_updates(
                 pool,
@@ -453,6 +595,9 @@ async def submit_turn(
                 mastery_decay_lambda=settings.mastery_decay_lambda,
                 mastery_alpha=settings.mastery_alpha,
                 skip_mastery_update=skip_mastery_update,
+                learner_message_chars=(len(payload.message.strip()) if payload.message.strip() else None),
+                tutor_response_chars=len(response_text),
+                fatigue_signal=(payload.signal == "FATIGUE"),
             )
         except Exception:
             logger.exception("Background update failed for session %s", session_key)

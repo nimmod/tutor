@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from app import llm
 from app.llm import OpenAILLMService, OllamaLLMService, StubLLMService, build_llm_service
 from app.schemas import TurnBrief
 
@@ -9,12 +10,27 @@ from app.schemas import TurnBrief
 def _brief() -> TurnBrief:
     return TurnBrief(
         age_band="adult",
+        ability_level="intermediate",
+        writing_fluency="developing",
+        cognitive_style="mixed",
         current_objective=UUID("10000000-0000-0000-0000-000000000001"),
         active_mode="CONCEPTUAL",
         mastery_snapshot={},
+        recent_outcomes=[],
         recent_errors=[],
         scaffolding_level=1,
         fatigue_level=0.1,
+        demand_level="L2",
+        response_contract={
+            "demand_level": "L2",
+            "response_type": "short explanation",
+            "target_length": "2-3 sentences",
+            "structure": "direct answer plus brief support",
+            "required_elements": ["direct answer", "supporting reason or example"],
+            "prompt_hint": "Reply in 2-3 sentences and include one supporting example.",
+            "downshift_applied": False,
+            "rationale": "mode=CONCEPTUAL",
+        },
         recent_dialogue=[],
     )
 
@@ -117,10 +133,12 @@ def test_ollama_evaluate_parses_valid_json(monkeypatch) -> None:
         intent="SUBMIT_ANSWER",
         signal=None,
         message="Long answer",
+        mode="FACTUAL",
     )
 
     assert result.outcome == "SUCCESS"
     assert result.suggested_next_action == "ADVANCE"
+    assert 0.0 <= result.format_adherence_score <= 1.0
 
 
 def test_openai_generation_falls_back_when_request_fails(monkeypatch) -> None:
@@ -166,9 +184,11 @@ def test_openai_evaluate_parses_valid_json(monkeypatch) -> None:
         intent="SUBMIT_ANSWER",
         signal=None,
         message="Long answer",
+        mode="FACTUAL",
     )
     assert result.outcome == "SUCCESS"
     assert result.suggested_next_action == "ADVANCE"
+    assert 0.0 <= result.confidence_score <= 1.0
 
 
 def test_stub_bootstrap_prompt_is_tutor_led() -> None:
@@ -179,5 +199,69 @@ def test_stub_bootstrap_prompt_is_tutor_led() -> None:
         message="",
         signal="BOOTSTRAP",
     )
-    assert "Let's begin" in text
+    assert "First task:" in text
+    assert "Expected response shape:" in text
     assert "You wrote" not in text
+
+
+def test_stub_non_fatigue_response_surfaces_shape_and_mode_template() -> None:
+    service = StubLLMService()
+    text = service.generate_tutor_response(
+        mode="ADVERSARIAL",
+        turn_brief=_brief(),
+        message="Here is my draft answer.",
+        signal=None,
+    )
+    assert "Expected response shape:" in text
+    assert "Next task:" in text
+    assert "counterargument" in text.lower()
+
+
+def test_prompt_generate_includes_contract_and_mode_template() -> None:
+    brief = _brief().model_copy(
+        update={"cognitive_style": "Teach me with artifacts, map first, then checkpoints."}
+    )
+    prompt = llm._prompt_generate(
+        mode="FORMAL_REASONING",
+        turn_brief=brief,
+        message="I think this follows logically.",
+        signal=None,
+    )
+    assert "Response contract:" in prompt
+    assert "Mode template guidance:" in prompt
+    assert "Expected response shape:" in prompt
+    assert "Learner cognitive-style brief:" in prompt
+
+
+def test_stub_evaluate_turn_returns_rubric_dimensions() -> None:
+    service = StubLLMService()
+    result = service.evaluate_turn(
+        exercised_concepts=[UUID("10000000-0000-0000-0000-000000000001")],
+        intent="SUBMIT_ANSWER",
+        signal=None,
+        message="First, define the claim. Next, support it with evidence and conclude clearly.",
+        mode="CONCEPTUAL",
+        response_contract=_brief().response_contract,
+    )
+    assert result.outcome in {"SUCCESS", "PARTIAL", "FAIL"}
+    assert 0.0 <= result.correctness_score <= 1.0
+    assert 0.0 <= result.format_adherence_score <= 1.0
+    assert 0.0 <= result.completeness_score <= 1.0
+    assert 0.0 <= result.structure_score <= 1.0
+    assert 0.0 <= result.reasoning_clarity_score <= 1.0
+    assert 0.0 <= result.evidence_use_score <= 1.0
+    assert 0.0 <= result.confidence_score <= 1.0
+
+
+def test_stub_evaluate_turn_fatigue_sets_low_stamina_guardrail() -> None:
+    service = StubLLMService()
+    result = service.evaluate_turn(
+        exercised_concepts=[UUID("10000000-0000-0000-0000-000000000001")],
+        intent="META",
+        signal="FATIGUE",
+        message="",
+        mode="FACTUAL",
+        response_contract=_brief().response_contract,
+    )
+    assert result.low_stamina_guardrail is True
+    assert result.downshift_recommended is True

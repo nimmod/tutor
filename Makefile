@@ -7,7 +7,7 @@ UVICORN := $(VENV)/bin/uvicorn
 PYTEST := $(VENV)/bin/pytest
 APP_URL ?= http://127.0.0.1:8000
 
-.PHONY: venv install test test-unit test-integration run db-init db-up db-down stack-up stack-down stack-smoke smoke e2e-local recover recover-api recover-watch health
+.PHONY: venv install test test-unit test-integration run db-init db-up db-down stack-up stack-down stack-smoke smoke e2e-local recover recover-api recover-watch health segment-metrics
 
 venv:
 	python3 -m venv $(VENV)
@@ -65,3 +65,6 @@ recover-watch:
 
 health:
 	curl -sS -H "x-admin-token: $$ADMIN_TOKEN" "$(APP_URL)/admin/health"
+
+segment-metrics:
+	$(PY) scripts/segment_metrics.py --since-hours 168

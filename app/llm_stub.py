@@ -27,5 +27,7 @@ def evaluate_turn(
     intent: str,
     signal: str | None,
     message: str,
+    mode: str,
+    response_contract: dict | None = None,
 ) -> EvaluationResult:
-    return _stub.evaluate_turn(exercised_concepts, intent, signal, message)
+    return _stub.evaluate_turn(exercised_concepts, intent, signal, message, mode, response_contract)

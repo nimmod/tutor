@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -72,6 +73,7 @@ def main() -> int:
     args = parser.parse_args()
 
     base = args.base_url.rstrip("/")
+    llm_provider = os.getenv("LLM_PROVIDER", "stub").strip().lower()
 
     status, registration = http_json(
         "POST",
@@ -88,6 +90,12 @@ def main() -> int:
     )
     require(status == 200, "bootstrap failed")
     session_id = bootstrap["session_id"]
+    require(bool((bootstrap.get("tutor_message") or "").strip()), "bootstrap tutor message missing")
+    if llm_provider == "stub":
+        require(
+            "Expected response shape:" in (bootstrap.get("tutor_message") or ""),
+            "bootstrap tutor message missing expected response shape",
+        )
 
     status, state = http_json(
         "GET",
@@ -96,8 +104,34 @@ def main() -> int:
     )
     require(status == 200, "state fetch failed")
     require(state["status"] in {"READY", "DIAGNOSTIC"}, "session not ready")
+    writing_target = state.get("writing_target") or {}
+    require(bool(writing_target), "state missing writing_target")
+    require(str(writing_target.get("demand_level", "")).startswith("L"), "invalid writing target demand level")
     base_mastery = float(state["objective_mastery"])
     base_version = int(state["version"])
+
+    status, profile_patch = http_json(
+        "PATCH",
+        f"{base}/profile?session_id={session_id}",
+        payload={
+            "age_band": "adult",
+            "ability_level": "advanced",
+            "writing_fluency": "advanced",
+            "cognitive_style": "analytic",
+        },
+        headers=auth_headers,
+    )
+    require(status == 200, "profile patch failed")
+    require(profile_patch["profile"]["ability_level"] == "advanced", "profile patch did not apply")
+
+    status, state_after_profile = http_json(
+        "GET",
+        f"{base}/session/{session_id}/state",
+        headers=auth_headers,
+    )
+    require(status == 200, "state fetch after profile patch failed")
+    prof_target = state_after_profile.get("writing_target") or {}
+    require(bool(prof_target), "state after profile patch missing writing_target")
 
     status, stream_body = http_text(
         "POST",
@@ -110,6 +144,8 @@ def main() -> int:
     require("event: tutor_complete" in stream_body, "missing tutor_complete")
     require("event: status_update" in stream_body, "missing status_update")
     require("data: EVALUATING" in stream_body, "missing EVALUATING transition")
+    if llm_provider == "stub":
+        require("Expected resp" in stream_body, "missing expected response shape in tutor output")
 
     post_state = wait_ready(base, session_id, auth_headers)
     require(int(post_state["version"]) > base_version, "state version did not increment")
@@ -136,6 +172,19 @@ def main() -> int:
         int(fatigue_state["version"]) > version_after_learning,
         "fatigue path did not complete background turn",
     )
+    status, post_fatigue_state = http_json(
+        "GET",
+        f"{base}/session/{session_id}/state",
+        headers=auth_headers,
+    )
+    require(status == 200, "state fetch after fatigue failed")
+    post_fatigue_target = post_fatigue_state.get("writing_target") or {}
+    require(bool(post_fatigue_target), "missing writing_target after fatigue")
+    if llm_provider == "stub":
+        require(
+            post_fatigue_target.get("demand_level") == "L1",
+            "expected fatigue adaptation to downshift writing target to L1",
+        )
 
     print("Smoke test passed:")
     print(f"  session_id={session_id}")

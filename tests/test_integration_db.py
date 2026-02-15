@@ -42,6 +42,11 @@ async def db_pool(database_url: str):
         await conn.execute(
             """
             TRUNCATE TABLE
+              subject_user_context,
+              learner_subject_progress,
+              subject_seed_edges,
+              subject_seed_concepts,
+              subject_catalog,
               dialogue_turns,
               retrieval_queue,
               attempts,
@@ -49,11 +54,14 @@ async def db_pool(database_url: str):
               learner_state,
               concept_edges,
               concepts,
+              tracks,
               domains,
               users
             RESTART IDENTITY CASCADE
             """
         )
+        # Reseed static catalog rows (subjects + seed concepts/edges) after cleanup.
+        await conn.execute(schema_sql)
 
     try:
         yield pool
@@ -133,6 +141,7 @@ def test_learning_turn_updates_mastery_and_version(client: TestClient) -> None:
     assert "event: tutor_chunk" in stream_body
     assert "event: tutor_complete" in stream_body
     assert "data: EVALUATING" in stream_body
+    assert "Expected resp" in stream_body
 
     updated = _wait_ready(client, session_id)
     assert updated["version"] > initial["version"]
@@ -177,6 +186,105 @@ def test_admin_health_endpoint_reports_ok(client: TestClient) -> None:
     assert payload["database_ok"] is True
     assert payload["llm_ok"] is True
     assert payload["llm_provider"] == "stub"
+
+
+def test_profile_endpoints_round_trip(client: TestClient) -> None:
+    _register_user(client)
+    bootstrap = client.post("/session/bootstrap", headers={"x-api-key": _api_key(client)})
+    assert bootstrap.status_code == 200
+    session_id = bootstrap.json()["session_id"]
+    headers = {"x-api-key": _api_key(client)}
+
+    profile_response = client.get(f"/profile?session_id={session_id}", headers=headers)
+    assert profile_response.status_code == 200
+    initial = profile_response.json()["profile"]
+    assert initial["age_band"] == "adult"
+    assert initial["ability_level"] == "intermediate"
+    assert initial["writing_fluency"] == "developing"
+    assert initial["cognitive_style"] == "mixed"
+
+    update_response = client.patch(
+        f"/profile?session_id={session_id}",
+        headers=headers,
+        json={
+            "age_band": "teen",
+            "ability_level": "advanced",
+            "writing_fluency": "proficient",
+            "cognitive_style": "story-first learner",
+        },
+    )
+    assert update_response.status_code == 200
+    updated = update_response.json()["profile"]
+    assert updated["age_band"] == "teen"
+    assert updated["ability_level"] == "advanced"
+    assert updated["writing_fluency"] == "proficient"
+    assert updated["cognitive_style"] == "story-first learner"
+
+    reread_response = client.get(f"/profile?session_id={session_id}", headers=headers)
+    assert reread_response.status_code == 200
+    reread = reread_response.json()["profile"]
+    assert reread == updated
+
+
+def test_auth_me_returns_registered_user(client: TestClient) -> None:
+    api_key = _register_user(client, name="Who Am I")
+    response = client.get("/auth/me", headers={"x-api-key": api_key})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["display_name"] == "Who Am I"
+    assert isinstance(payload["user_id"], str)
+
+
+def test_session_state_writing_target_reflects_profile_and_adaptation(client: TestClient) -> None:
+    _register_user(client)
+    headers = {"x-api-key": _api_key(client)}
+
+    bootstrap = client.post("/session/bootstrap", headers=headers)
+    assert bootstrap.status_code == 200
+    session_id = bootstrap.json()["session_id"]
+
+    initial_state = client.get(f"/session/{session_id}/state", headers=headers)
+    assert initial_state.status_code == 200
+    initial_target = initial_state.json()["writing_target"]
+    assert initial_target is not None
+    assert initial_target["demand_level"] in {"L1", "L2", "L3", "L4"}
+
+    update_profile = client.patch(
+        f"/profile?session_id={session_id}",
+        headers=headers,
+        json={
+            "age_band": "adult",
+            "ability_level": "advanced",
+            "writing_fluency": "advanced",
+            "cognitive_style": "analytic",
+        },
+    )
+    assert update_profile.status_code == 200
+
+    updated_state = client.get(f"/session/{session_id}/state", headers=headers)
+    assert updated_state.status_code == 200
+    updated_target = updated_state.json()["writing_target"]
+    assert updated_target is not None
+    # DIAGNOSTIC mode caps writing demand at L2.
+    assert updated_target["demand_level"] in {"L1", "L2"}
+
+    _submit_stream(
+        client,
+        {
+            "session_id": session_id,
+            "message": "",
+            "signal": "FATIGUE",
+        },
+    )
+    post_fatigue = _wait_ready(client, session_id)
+    assert post_fatigue["status"] == "READY"
+
+    final_state = client.get(f"/session/{session_id}/state", headers=headers)
+    assert final_state.status_code == 200
+    final_target = final_state.json()["writing_target"]
+    assert final_target is not None
+    assert final_target["demand_level"] in {"L1", "L2"}
+    assert "reduced" in final_target["rationale"].lower()
 
 
 def test_subject_delete_endpoint_deactivates_user_subject_tree(client: TestClient) -> None:
@@ -348,3 +456,73 @@ async def test_recover_stuck_sessions(db_pool) -> None:
             session_id,
         )
     assert status == "READY"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_creates_default_track_and_backfills_missing_track_ids(db_pool) -> None:
+    user = await store.create_user(db_pool, "Track User")
+    first_session = await store.bootstrap_default_session(
+        db_pool,
+        user_id=user["id"],
+        subject="Scientific Thinking",
+    )
+    domain_id = first_session["domain_id"]
+
+    async with db_pool.acquire() as conn:
+        track = await conn.fetchrow(
+            """
+            SELECT id, name
+            FROM tracks
+            WHERE domain_id = $1
+            """,
+            domain_id,
+        )
+        assert track is not None
+        assert track["name"] == "Foundations"
+
+        total_concepts = await conn.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM concepts
+            WHERE domain_id = $1
+            """,
+            domain_id,
+        )
+        tracked_concepts = await conn.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM concepts
+            WHERE domain_id = $1
+              AND track_id = $2
+            """,
+            domain_id,
+            track["id"],
+        )
+        assert tracked_concepts == total_concepts
+
+        await conn.execute(
+            """
+            UPDATE concepts
+            SET track_id = NULL
+            WHERE domain_id = $1
+            """,
+            domain_id,
+        )
+
+    await store.bootstrap_default_session(
+        db_pool,
+        user_id=user["id"],
+        subject="Scientific Thinking",
+    )
+
+    async with db_pool.acquire() as conn:
+        null_track_ids = await conn.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM concepts
+            WHERE domain_id = $1
+              AND track_id IS NULL
+            """,
+            domain_id,
+        )
+    assert null_track_ids == 0

@@ -16,10 +16,34 @@ from app.engine import (
     difficulty_action,
     should_exit_diagnostic,
 )
-from app.schemas import EvaluationResult, SessionStateResponse, SubjectSummary, TurnBrief
+from app.schemas import EvaluationResult, LearnerProfile, SessionStateResponse, SubjectSummary, TurnBrief
+
+AGE_BAND_OPTIONS = {"child", "teen", "adult"}
+ABILITY_LEVEL_OPTIONS = {"foundational", "intermediate", "advanced"}
+WRITING_FLUENCY_OPTIONS = {"emerging", "developing", "proficient", "advanced"}
+DEFAULT_TRACK_NAME = "Foundations"
+DEFAULT_TRACK_DESCRIPTION = "Implicit default track for single-track sessions."
 
 def _seed_concept_id(subject_id: UUID, concept_key: str) -> UUID:
     return uuid5(subject_id, concept_key)
+
+
+async def _ensure_default_track(conn: asyncpg.Connection, domain_id: UUID) -> UUID:
+    track_id = await conn.fetchval(
+        """
+        INSERT INTO tracks (domain_id, name, description)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (domain_id, name)
+        DO UPDATE SET description = EXCLUDED.description
+        RETURNING id
+        """,
+        domain_id,
+        DEFAULT_TRACK_NAME,
+        DEFAULT_TRACK_DESCRIPTION,
+    )
+    if track_id is None:
+        raise RuntimeError("Could not resolve default track")
+    return UUID(str(track_id))
 
 
 def _normalize_optional_text(value: str | None) -> str | None:
@@ -47,6 +71,33 @@ def _compose_subject_context(
     if not parts:
         return None
     return "\n".join(parts)
+
+
+def _normalize_cognitive_style(value: Any) -> str:
+    normalized = str(value or "").strip()
+    if not normalized:
+        return "mixed"
+    return normalized
+
+
+def _profile_from_values(age_band: str | None, preferences: dict[str, Any]) -> LearnerProfile:
+    raw_age_band = (age_band or "").strip().lower()
+    normalized_age_band = raw_age_band if raw_age_band in AGE_BAND_OPTIONS else "adult"
+
+    raw_ability = str(preferences.get("ability_level", "")).strip().lower()
+    ability_level = raw_ability if raw_ability in ABILITY_LEVEL_OPTIONS else "intermediate"
+
+    raw_writing = str(preferences.get("writing_fluency", "")).strip().lower()
+    writing_fluency = raw_writing if raw_writing in WRITING_FLUENCY_OPTIONS else "developing"
+
+    cognitive_style = _normalize_cognitive_style(preferences.get("cognitive_style"))
+
+    return LearnerProfile(
+        age_band=normalized_age_band,
+        ability_level=ability_level,
+        writing_fluency=writing_fluency,
+        cognitive_style=cognitive_style,
+    )
 
 
 async def _upsert_subject_context(
@@ -686,6 +737,7 @@ async def bootstrap_default_session(
                 """,
                 subject_name,
             )
+            default_track_id = await _ensure_default_track(conn, domain_id)
             concept_ids: dict[str, UUID] = {}
             for row in concept_rows:
                 concept_key = str(row["concept_key"])
@@ -693,12 +745,14 @@ async def bootstrap_default_session(
                 concept_ids[concept_key] = concept_id
                 await conn.execute(
                     """
-                    INSERT INTO concepts (id, domain_id, name, difficulty, abstraction_level)
-                    VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (id) DO NOTHING
+                    INSERT INTO concepts (id, domain_id, track_id, name, difficulty, abstraction_level)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (id)
+                    DO UPDATE SET track_id = COALESCE(concepts.track_id, EXCLUDED.track_id)
                     """,
                     concept_id,
                     domain_id,
+                    default_track_id,
                     row["name"],
                     row["difficulty"],
                     row["abstraction_level"],
@@ -779,6 +833,107 @@ async def fetch_session(conn: asyncpg.Connection, session_id: UUID) -> asyncpg.R
         """,
         session_id,
     )
+
+
+async def fetch_learner_profile(
+    pool: asyncpg.Pool,
+    *,
+    user_id: UUID,
+    session_id: UUID,
+) -> dict[str, Any]:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT s.session_id, s.domain_id, l.age_band, l.preferences
+            FROM session_state AS s
+            JOIN learner_state AS l
+              ON l.user_id = s.user_id
+             AND l.domain_id = s.domain_id
+            WHERE s.session_id = $1
+              AND s.user_id = $2
+            """,
+            session_id,
+            user_id,
+        )
+    if row is None:
+        raise ValueError("Session not found")
+
+    preferences = _as_dict(row["preferences"])
+    profile = _profile_from_values(row["age_band"], preferences)
+    return {
+        "session_id": row["session_id"],
+        "domain_id": row["domain_id"],
+        "profile": profile.model_dump(),
+    }
+
+
+async def update_learner_profile(
+    pool: asyncpg.Pool,
+    *,
+    user_id: UUID,
+    session_id: UUID,
+    age_band: str | None = None,
+    ability_level: str | None = None,
+    writing_fluency: str | None = None,
+    cognitive_style: str | None = None,
+) -> dict[str, Any]:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """
+                SELECT s.session_id, s.domain_id, l.age_band, l.preferences
+                FROM session_state AS s
+                JOIN learner_state AS l
+                  ON l.user_id = s.user_id
+                 AND l.domain_id = s.domain_id
+                WHERE s.session_id = $1
+                  AND s.user_id = $2
+                FOR UPDATE
+                """,
+                session_id,
+                user_id,
+            )
+            if row is None:
+                raise ValueError("Session not found")
+
+            preferences = _as_dict(row["preferences"])
+            updated_age_band = age_band if age_band is not None else row["age_band"]
+
+            if ability_level is not None:
+                preferences["ability_level"] = ability_level
+            if writing_fluency is not None:
+                preferences["writing_fluency"] = writing_fluency
+            if cognitive_style is not None:
+                preferences["cognitive_style"] = cognitive_style
+
+            profile = _profile_from_values(updated_age_band, preferences)
+            await conn.execute(
+                """
+                UPDATE learner_state
+                SET age_band = $3,
+                    preferences = $4::jsonb,
+                    updated_at = NOW()
+                WHERE user_id = $1
+                  AND domain_id = $2
+                """,
+                user_id,
+                row["domain_id"],
+                profile.age_band,
+                json.dumps(
+                    {
+                        **preferences,
+                        "ability_level": profile.ability_level,
+                        "writing_fluency": profile.writing_fluency,
+                        "cognitive_style": profile.cognitive_style,
+                    }
+                ),
+            )
+
+    return {
+        "session_id": row["session_id"],
+        "domain_id": row["domain_id"],
+        "profile": profile.model_dump(),
+    }
 
 
 async def fetch_state_response(pool: asyncpg.Pool, session_id: UUID) -> SessionStateResponse | None:
@@ -925,9 +1080,13 @@ async def build_turn_brief(
         turns = list(reversed(turns))[-3:]
         recent_dialogue = [{"role": row["role"], "content": row["content"]} for row in turns]
 
-        recent_outcomes = await conn.fetch(
+        recent_rows = await conn.fetch(
             """
-            SELECT outcome
+            SELECT
+                outcome,
+                COALESCE(format_adherence_score, 0.5)::float AS format_adherence_score,
+                COALESCE(confidence_score, 0.5)::float AS confidence_score,
+                COALESCE(low_stamina_guardrail, FALSE) AS low_stamina_guardrail
             FROM attempts
             WHERE user_id = $1
             ORDER BY created_at DESC
@@ -935,11 +1094,16 @@ async def build_turn_brief(
             """,
             session["user_id"],
         )
-        fail_count = sum(1 for row in recent_outcomes if row["outcome"] == "FAIL")
-        fail_rate = (fail_count / len(recent_outcomes)) if recent_outcomes else 0.0
+        recent_outcome_values = [str(row["outcome"]) for row in recent_rows]
+        recent_format_scores = [float(row["format_adherence_score"]) for row in recent_rows]
+        recent_confidence_scores = [float(row["confidence_score"]) for row in recent_rows]
+        low_stamina_recent = any(bool(row["low_stamina_guardrail"]) for row in recent_rows)
+        fail_count = sum(1 for outcome in recent_outcome_values if outcome == "FAIL")
+        fail_rate = (fail_count / len(recent_rows)) if recent_rows else 0.0
         fatigue_level = 0.8 if fatigue_signal else min(1.0, fail_rate * 0.8)
 
         preferences = _as_dict(learner["preferences"] if learner else {})
+        profile = _profile_from_values((learner["age_band"] if learner else None), preferences)
         scaffolding_level = int(preferences.get("scaffolding_level", 1))
         subject_context = None
         domain_name = await conn.fetchval(
@@ -985,11 +1149,18 @@ async def build_turn_brief(
                 )
 
         return TurnBrief(
-            age_band=(learner["age_band"] if learner else "adult"),
+            age_band=profile.age_band,
+            ability_level=profile.ability_level,
+            writing_fluency=profile.writing_fluency,
+            cognitive_style=profile.cognitive_style,
             current_objective=objective_id,
             active_mode=session["active_mode"],
             subject_context=subject_context,
             mastery_snapshot=mastery_snapshot,
+            recent_outcomes=recent_outcome_values,
+            recent_format_scores=recent_format_scores,
+            recent_confidence_scores=recent_confidence_scores,
+            low_stamina_recent=low_stamina_recent,
             recent_errors=recent_errors,
             scaffolding_level=scaffolding_level,
             fatigue_level=fatigue_level,
@@ -1065,6 +1236,9 @@ async def apply_background_updates(
     mastery_decay_lambda: float,
     mastery_alpha: float,
     skip_mastery_update: bool,
+    learner_message_chars: int | None = None,
+    tutor_response_chars: int | None = None,
+    fatigue_signal: bool = False,
 ) -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -1074,7 +1248,7 @@ async def apply_background_updates(
 
             learner = await conn.fetchrow(
                 """
-                SELECT mastery, version
+                SELECT mastery, version, age_band, preferences
                 FROM learner_state
                 WHERE user_id = $1 AND domain_id = $2
                 FOR UPDATE
@@ -1083,6 +1257,8 @@ async def apply_background_updates(
                 session["domain_id"],
             )
             mastery = _as_dict(learner["mastery"] if learner else {})
+            learner_preferences = _as_dict(learner["preferences"] if learner else {})
+            profile_snapshot = _profile_from_values((learner["age_band"] if learner else None), learner_preferences)
             now = evaluation.scored_at.astimezone(UTC)
 
             objective_id = session["objective_concept_id"]
@@ -1101,19 +1277,76 @@ async def apply_background_updates(
                     await _update_retrieval(conn, session["user_id"], concept_id, evaluation.outcome, now)
 
             for concept_id in exercised:
-                await conn.execute(
+                retry_count = await conn.fetchval(
                     """
-                    INSERT INTO attempts (
-                        user_id, concept_id, mode, outcome, error_type, scaffolding_level, latency_ms
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    SELECT COUNT(*)
+                    FROM attempts
+                    WHERE user_id = $1
+                      AND concept_id = $2
                     """,
                     session["user_id"],
                     concept_id,
+                )
+                retry_count = int(retry_count or 0)
+                await conn.execute(
+                    """
+                    INSERT INTO attempts (
+                        user_id,
+                        concept_id,
+                        session_id,
+                        mode,
+                        outcome,
+                        error_type,
+                        correctness_score,
+                        format_adherence_score,
+                        completeness_score,
+                        structure_score,
+                        reasoning_clarity_score,
+                        evidence_use_score,
+                        confidence_score,
+                        low_stamina_guardrail,
+                        downshift_recommended,
+                        age_band_snapshot,
+                        ability_level_snapshot,
+                        writing_fluency_snapshot,
+                        cognitive_style_snapshot,
+                        scaffolding_level,
+                        latency_ms,
+                        learner_message_chars,
+                        tutor_response_chars,
+                        fatigue_signal,
+                        retry_count
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                        $11, $12, $13, $14, $15, $16, $17, $18,
+                        $19, $20, $21, $22, $23, $24, $25
+                    )
+                    """,
+                    session["user_id"],
+                    concept_id,
+                    session_id,
                     selected_mode,
                     evaluation.outcome,
                     evaluation.error_type,
+                    evaluation.correctness_score,
+                    evaluation.format_adherence_score,
+                    evaluation.completeness_score,
+                    evaluation.structure_score,
+                    evaluation.reasoning_clarity_score,
+                    evaluation.evidence_use_score,
+                    evaluation.confidence_score,
+                    evaluation.low_stamina_guardrail,
+                    evaluation.downshift_recommended,
+                    profile_snapshot.age_band,
+                    profile_snapshot.ability_level,
+                    profile_snapshot.writing_fluency,
+                    profile_snapshot.cognitive_style,
                     1,
                     None,
+                    learner_message_chars,
+                    tutor_response_chars,
+                    fatigue_signal,
+                    retry_count,
                 )
 
             await conn.execute(
@@ -1191,6 +1424,72 @@ async def apply_background_updates(
                 new_mode,
                 diagnostic_count,
             )
+
+
+async def fetch_turn_metrics_summary(
+    pool: asyncpg.Pool,
+    *,
+    since_hours: int = 168,
+) -> dict[str, Any]:
+    normalized_hours = max(1, int(since_hours))
+    window_start = datetime.now(UTC) - timedelta(hours=normalized_hours)
+    async with pool.acquire() as conn:
+        totals = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::int AS turns,
+                COUNT(*) FILTER (WHERE fatigue_signal = TRUE)::int AS fatigue_turns,
+                COALESCE(AVG(COALESCE(learner_message_chars, 0)), 0)::float AS avg_learner_chars,
+                COALESCE(AVG(COALESCE(tutor_response_chars, 0)), 0)::float AS avg_tutor_chars
+            FROM attempts
+            WHERE created_at >= $1
+            """,
+            window_start,
+        )
+        rows = await conn.fetch(
+            """
+            SELECT
+                mode,
+                COUNT(*)::int AS turns,
+                COUNT(*) FILTER (WHERE outcome = 'SUCCESS')::int AS success_count,
+                COUNT(*) FILTER (WHERE outcome = 'PARTIAL')::int AS partial_count,
+                COUNT(*) FILTER (WHERE outcome = 'FAIL')::int AS fail_count,
+                COALESCE(AVG(COALESCE(learner_message_chars, 0)), 0)::float AS avg_learner_chars,
+                COALESCE(AVG(COALESCE(tutor_response_chars, 0)), 0)::float AS avg_tutor_chars,
+                COALESCE(AVG(COALESCE(retry_count, 0)), 0)::float AS avg_retry_count
+            FROM attempts
+            WHERE created_at >= $1
+            GROUP BY mode
+            ORDER BY turns DESC, mode ASC
+            """,
+            window_start,
+        )
+    by_mode: list[dict[str, Any]] = []
+    for row in rows:
+        turns = int(row["turns"] or 0)
+        success_count = int(row["success_count"] or 0)
+        success_rate = (success_count / turns) if turns > 0 else 0.0
+        by_mode.append(
+            {
+                "mode": row["mode"],
+                "turns": turns,
+                "success_count": success_count,
+                "partial_count": int(row["partial_count"] or 0),
+                "fail_count": int(row["fail_count"] or 0),
+                "success_rate": round(success_rate, 4),
+                "avg_learner_chars": float(row["avg_learner_chars"] or 0.0),
+                "avg_tutor_chars": float(row["avg_tutor_chars"] or 0.0),
+                "avg_retry_count": float(row["avg_retry_count"] or 0.0),
+            }
+        )
+    return {
+        "since_hours": normalized_hours,
+        "turns": int((totals["turns"] if totals else 0) or 0),
+        "fatigue_turns": int((totals["fatigue_turns"] if totals else 0) or 0),
+        "avg_learner_chars": float((totals["avg_learner_chars"] if totals else 0.0) or 0.0),
+        "avg_tutor_chars": float((totals["avg_tutor_chars"] if totals else 0.0) or 0.0),
+        "by_mode": by_mode,
+    }
 
 
 async def _sync_subject_progress(
