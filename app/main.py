@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
@@ -12,6 +13,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, load_settings
 from app.db import Database
@@ -44,6 +46,14 @@ from app.sse import SSEBroker
 from app import store
 
 logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+LEGACY_STATIC_DIR = PROJECT_ROOT / "static"
+LEGACY_INDEX_PATH = LEGACY_STATIC_DIR / "index.html"
+LEGACY_APP_JS_PATH = LEGACY_STATIC_DIR / "app.js"
+VUE_DIST_DIR = PROJECT_ROOT / "frontend-vue" / "dist"
+VUE_INDEX_PATH = VUE_DIST_DIR / "index.html"
+VUE_ASSETS_DIR = VUE_DIST_DIR / "assets"
 
 
 def _with_demand_contract(turn_brief, *, selected_mode: str, fatigue_signal: bool):
@@ -104,8 +114,18 @@ def _build_writing_target(turn_brief, *, selected_mode: str) -> WritingTarget | 
 
 
 def sse_event(event: str, data: object) -> str:
+    """Format a Server-Sent Event frame.
+
+    SSE requires each payload line to be prefixed with `data:`. If we embed raw
+    newlines inside a single `data:` line, browsers will treat subsequent lines
+    as separate fields and the frontend parser will drop them.
+    """
     body = data if isinstance(data, str) else json.dumps(data)
-    return f"event: {event}\ndata: {body}\n\n"
+    # Normalize CRLF/CR to LF so we can safely split and preserve empty lines.
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    data_lines = body.split("\n")
+    framed = "\n".join(f"data: {line}" for line in data_lines)
+    return f"event: {event}\n{framed}\n\n"
 
 
 async def _check_database_health(pool) -> bool:
@@ -238,16 +258,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Agentic Tutor V0", lifespan=lifespan)
+app.mount("/assets", StaticFiles(directory=str(VUE_ASSETS_DIR), check_dir=False), name="vue-assets")
+
+
+def _default_index_path() -> Path:
+    if VUE_INDEX_PATH.exists():
+        return VUE_INDEX_PATH
+    return LEGACY_INDEX_PATH
 
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse("static/index.html")
+    return FileResponse(str(_default_index_path()))
+
+
+@app.get("/legacy")
+async def legacy_index() -> FileResponse:
+    return FileResponse(str(LEGACY_INDEX_PATH))
 
 
 @app.get("/app.js")
 async def app_js() -> FileResponse:
-    return FileResponse("static/app.js", media_type="application/javascript")
+    return FileResponse(str(LEGACY_APP_JS_PATH), media_type="application/javascript")
 
 
 @app.get("/subjects", response_model=SubjectsResponse)
@@ -564,6 +596,24 @@ async def submit_turn(
         selected_mode=selected_mode,
         fatigue_signal=(payload.signal == "FATIGUE"),
     )
+    plan = await asyncio.to_thread(
+        llm.plan_turn,
+        selected_mode,
+        turn_brief,
+        payload.message,
+        payload.signal,
+    )
+    try:
+        await store.set_session_tutor_plan(
+            pool,
+            session_id=session_id,
+            action=(plan.get("action") if isinstance(plan, dict) else None),
+            subtopic=(plan.get("subtopic") if isinstance(plan, dict) else None),
+            rationale=(plan.get("rationale") if isinstance(plan, dict) else None),
+        )
+    except Exception:
+        logger.exception("Could not persist tutor plan for session %s", session_key)
+    turn_brief = turn_brief.model_copy(update={"tutor_plan": plan})
     response_text = await asyncio.to_thread(
         llm.generate_tutor_response,
         selected_mode,
@@ -592,6 +642,7 @@ async def submit_turn(
                 session_id=session_id,
                 selected_mode=selected_mode,
                 evaluation=evaluation,
+                tutor_plan=plan if isinstance(plan, dict) else None,
                 mastery_decay_lambda=settings.mastery_decay_lambda,
                 mastery_alpha=settings.mastery_alpha,
                 skip_mastery_update=skip_mastery_update,

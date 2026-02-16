@@ -4,16 +4,18 @@ from uuid import UUID
 
 from app import llm
 from app.llm import OpenAILLMService, OllamaLLMService, StubLLMService, build_llm_service
-from app.schemas import TurnBrief
+from app.schemas import DialogueTurn, TurnBrief
 
 
 def _brief() -> TurnBrief:
     return TurnBrief(
+        domain_name="General Reasoning",
         age_band="adult",
         ability_level="intermediate",
         writing_fluency="developing",
         cognitive_style="mixed",
         current_objective=UUID("10000000-0000-0000-0000-000000000001"),
+        current_objective_name="Inference",
         active_mode="CONCEPTUAL",
         mastery_snapshot={},
         recent_outcomes=[],
@@ -199,7 +201,11 @@ def test_stub_bootstrap_prompt_is_tutor_led() -> None:
         message="",
         signal="BOOTSTRAP",
     )
-    assert "First task:" in text
+    assert "Teach:" in text
+    assert "Check:" in text
+    assert "Work:" in text
+    assert "Done when:" in text
+    assert "Next:" in text
     assert "Expected response shape:" in text
     assert "You wrote" not in text
 
@@ -213,7 +219,12 @@ def test_stub_non_fatigue_response_surfaces_shape_and_mode_template() -> None:
         signal=None,
     )
     assert "Expected response shape:" in text
-    assert "Next task:" in text
+    assert "Feedback:" in text
+    assert "Teach:" in text
+    assert "Check:" in text
+    assert "Work:" in text
+    assert "Done when:" in text
+    assert "Next:" in text
     assert "counterargument" in text.lower()
 
 
@@ -229,8 +240,44 @@ def test_prompt_generate_includes_contract_and_mode_template() -> None:
     )
     assert "Response contract:" in prompt
     assert "Mode template guidance:" in prompt
+    assert "Domain: General Reasoning" in prompt
+    assert "Objective: Inference" in prompt
     assert "Expected response shape:" in prompt
+    assert "Use EXACT section headings in this order:" in prompt
+    assert "Done when:" in prompt
     assert "Learner cognitive-style brief:" in prompt
+
+
+def test_prompt_generate_rotates_subtopic_when_recent_mentions_councils() -> None:
+    brief = _brief().model_copy(
+        update={
+            "domain_name": "Foundational Buddhist concepts",
+            "current_objective_name": "Foundational Buddhist concepts: Historical Development",
+            "recent_dialogue": [
+                DialogueTurn(role="tutor", content="We just covered early Buddhist councils."),
+                DialogueTurn(role="learner", content="Tell me more about the councils."),
+            ],
+        }
+    )
+    prompt = llm._prompt_generate(
+        mode="CONCEPTUAL",
+        turn_brief=brief,
+        message="I think the councils were important.",
+        signal=None,
+    )
+    assert "Subtopic target for this turn:" in prompt
+    assert "early Buddhist councils" not in prompt.split("Subtopic target for this turn:")[1].split("\n")[0]
+
+
+def test_prompt_generate_bootstrap_constrains_generic_output() -> None:
+    prompt = llm._prompt_generate(
+        mode="DIAGNOSTIC",
+        turn_brief=_brief(),
+        message="",
+        signal="BOOTSTRAP",
+    )
+    assert "do not use generic stock examples unrelated to them" in prompt
+    assert "Check must be exactly one question sentence." in prompt
 
 
 def test_stub_evaluate_turn_returns_rubric_dimensions() -> None:

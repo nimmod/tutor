@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 import asyncpg
 import pytest
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app import store
+from app.schemas import EvaluationResult
 
 pytestmark = pytest.mark.integration
 
@@ -146,6 +149,74 @@ def test_learning_turn_updates_mastery_and_version(client: TestClient) -> None:
     updated = _wait_ready(client, session_id)
     assert updated["version"] > initial["version"]
     assert updated["objective_mastery"] > initial["objective_mastery"]
+
+
+@pytest.mark.asyncio
+async def test_apply_background_updates_advances_objective(db_pool) -> None:
+    user = await store.create_user(db_pool, "Progress User")
+    ids = await store.bootstrap_default_session(
+        db_pool,
+        user_id=UUID(str(user["id"])),
+        subject="Foundational Buddhist concepts",
+    )
+    session_id = UUID(str(ids["session_id"]))
+
+    async with db_pool.acquire() as conn:
+        session = await store.fetch_session(conn, session_id)
+        assert session is not None
+        domain_id = UUID(str(session["domain_id"]))
+        first_objective = UUID(str(session["objective_concept_id"]))
+
+        row = await conn.fetchrow(
+            """
+            SELECT e.child_id
+            FROM concept_edges AS e
+            JOIN concepts AS c ON c.id = e.parent_id
+            WHERE c.domain_id = $1
+              AND e.parent_id = $2
+            ORDER BY e.child_id
+            LIMIT 1
+            """,
+            domain_id,
+            first_objective,
+        )
+        assert row is not None
+        expected_next = UUID(str(row["child_id"]))
+
+    evaluation = EvaluationResult(
+        concepts_exercised=[first_objective],
+        outcome="SUCCESS",
+        error_type=None,
+        suggested_next_action="ADVANCE",
+        correctness_score=0.9,
+        format_adherence_score=0.9,
+        completeness_score=0.9,
+        structure_score=0.9,
+        reasoning_clarity_score=0.9,
+        evidence_use_score=0.5,
+        confidence_score=0.9,
+        low_stamina_guardrail=False,
+        downshift_recommended=False,
+        scored_at=datetime.now(UTC),
+    )
+
+    await store.apply_background_updates(
+        db_pool,
+        session_id=session_id,
+        selected_mode="CONCEPTUAL",
+        evaluation=evaluation,
+        mastery_decay_lambda=0.0,
+        mastery_alpha=1.0,
+        skip_mastery_update=False,
+        learner_message_chars=120,
+        tutor_response_chars=240,
+        fatigue_signal=False,
+    )
+
+    async with db_pool.acquire() as conn:
+        session = await store.fetch_session(conn, session_id)
+        assert session is not None
+        assert UUID(str(session["objective_concept_id"])) == expected_next
 
 
 def test_fatigue_turn_does_not_change_mastery(client: TestClient) -> None:

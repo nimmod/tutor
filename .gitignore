@@ -25,3 +25,6 @@ dist/
 
 # OS/editor files
 .DS_Store
+
+# Frontend workspace
+frontend-vue/node_modules/

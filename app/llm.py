@@ -25,11 +25,28 @@ ALLOWED_MODES = {
 }
 ALLOWED_OUTCOMES = {"SUCCESS", "PARTIAL", "FAIL"}
 
+ALLOWED_TUTOR_ACTIONS = {
+    "ASK_DEFINITION",
+    "ASK_EXAMPLE",
+    "ASK_CONTRAST",
+    "ASK_APPLICATION",
+    "RETRIEVAL_CHECK",
+    "RETEACH",
+}
+
 
 class LLMService(Protocol):
     def classify_intent(self, message: str, signal: str | None) -> str: ...
 
     def select_mode(self, turn_brief: TurnBrief, message: str, signal: str | None) -> str: ...
+
+    def plan_turn(
+        self,
+        mode: str,
+        turn_brief: TurnBrief,
+        message: str,
+        signal: str | None,
+    ) -> dict[str, Any]: ...
 
     def generate_tutor_response(
         self,
@@ -72,6 +89,31 @@ class StubLLMService:
             return "CONCEPTUAL"
         return "FACTUAL"
 
+    def plan_turn(
+        self,
+        mode: str,
+        turn_brief: TurnBrief,
+        message: str,
+        signal: str | None,
+    ) -> dict[str, Any]:
+        if signal == "BOOTSTRAP":
+            return {"action": "ASK_DEFINITION", "subtopic": None, "rationale": "bootstrap"}
+        if signal == "FATIGUE":
+            return {"action": "ASK_DEFINITION", "subtopic": None, "rationale": "fatigue_downshift"}
+
+        trimmed = (message or "").strip()
+        word_count = len([t for t in trimmed.replace("\n", " ").split(" ") if t])
+        if not trimmed:
+            return {"action": "ASK_DEFINITION", "subtopic": None, "rationale": "empty_message"}
+        if word_count < 12:
+            return {"action": "ASK_EXAMPLE", "subtopic": None, "rationale": "too_short"}
+        lower = trimmed.lower()
+        if "compare" in lower or "difference" in lower or "contrast" in lower:
+            return {"action": "ASK_CONTRAST", "subtopic": None, "rationale": "contrast_signal"}
+        if any(token in lower for token in ("apply", "practice", "in daily life", "in life")):
+            return {"action": "ASK_APPLICATION", "subtopic": None, "rationale": "application_signal"}
+        return {"action": "ASK_EXAMPLE", "subtopic": None, "rationale": "default"}
+
     def generate_tutor_response(
         self,
         mode: str,
@@ -79,32 +121,121 @@ class StubLLMService:
         message: str,
         signal: str | None,
     ) -> str:
-        objective = str(turn_brief.current_objective) if turn_brief.current_objective else "current concept"
-        context_prefix = ""
+        objective = _objective_label(turn_brief)
+        domain = (turn_brief.domain_name or "").strip()
+        context_line = ""
         if turn_brief.subject_context:
             context_line = turn_brief.subject_context.replace("\n", " | ")
-            context_prefix = f"Context: {context_line}. "
-        expected_shape = _expected_response_shape(turn_brief)
+        expected_shape = _expected_response_shape(turn_brief) or "short explanation"
         mode_template = _mode_template_line(mode)
-        shape_prefix = f"Expected response shape: {expected_shape}. " if expected_shape else ""
+        done_when = _stub_done_when(turn_brief)
+        intent = self.classify_intent(message, signal)
+        plan = turn_brief.tutor_plan or {}
+        plan_action = str(plan.get("action") or "").strip().upper()
+        if plan_action not in ALLOWED_TUTOR_ACTIONS:
+            plan_action = ""
+
         if signal == "BOOTSTRAP":
-            return (
-                f"Mode: {mode}. Objective: {objective}. {context_prefix}"
-                f"{shape_prefix}"
-                f"First task: {mode_template}"
+            teach = (
+                f"Let’s begin with {objective} in {domain or 'this subject'}. "
+                "Focus on how it works first, then apply it once in a concrete way."
             )
+            check = f"What do you think is the most important core idea in {objective}?"
+            work = f"Now try this: {mode_template}"
+            next_step = "Send that, and I’ll decide whether to advance or reteach with you."
+            return _structured_stub_response(
+                mode=mode,
+                objective=objective,
+                context_line=context_line,
+                expected_shape=expected_shape,
+                feedback="(none yet; this is your first prompt)",
+                teach=teach,
+                check=check,
+                work=work,
+                done_when=done_when,
+                next_step=next_step,
+            )
+
         if signal == "FATIGUE":
-            return (
-                f"Mode: {mode}. We will downshift the task on {objective}. "
-                "Expected response shape: one short sentence. "
-                "Start with one short step and focus on correctness, not speed."
+            teach = f"No rush. For {objective}, we just need one clear idea stated correctly."
+            check = "What is one point you feel confident stating right now?"
+            work = "Try one short sentence: one claim and one reason."
+            next_step = "If that still feels heavy, send 'I\\'m Stuck' and we’ll downshift further."
+            return _structured_stub_response(
+                mode=mode,
+                objective=objective,
+                context_line=context_line,
+                expected_shape="one short sentence",
+                feedback="Thanks. We’ll keep this light and just get one clear sentence on the page.",
+                teach=teach,
+                check=check,
+                work=work,
+                done_when=["one clear claim", "one reason", "keep it to one sentence"],
+                next_step=next_step,
             )
-        trimmed = message.strip() or "No learner input received"
-        return (
-            f"Mode: {mode}. Objective: {objective}. {context_prefix}"
-            f"{shape_prefix}"
-            f"You wrote: '{trimmed}'. "
-            f"Next task: {mode_template}"
+
+        learner_input = message.strip() or ""
+        rubric = _deterministic_rubric(
+            learner_input,
+            turn_brief.response_contract,
+            signal=signal,
+            intent=intent,
+        )
+        min_sent, max_sent = _expected_sentence_band(turn_brief.response_contract)
+        sent_count = _sentence_count(learner_input)
+
+        if not learner_input:
+            feedback = "I didn’t receive an answer yet. Write one attempt, even if it’s rough."
+        else:
+            parts: list[str] = []
+            # Format feedback is reliable even for the stub evaluator.
+            if min_sent <= sent_count <= max_sent:
+                parts.append("Format looks on-target for the requested length.")
+            else:
+                parts.append(
+                    f"Adjust the length: aim for {min_sent}-{max_sent} sentence(s) (you wrote {sent_count})."
+                )
+
+            if rubric.get("outcome") == "SUCCESS":
+                parts.append("Nice: you included enough detail to work with.")
+            elif rubric.get("outcome") == "PARTIAL":
+                parts.append("You’ve got the idea; add one concrete supporting detail.")
+            else:
+                parts.append("Right now it’s too thin; add a clear claim plus a reason.")
+            feedback = " ".join(parts)
+
+        teach = (
+            f"Let’s make this feel less like a loop. In {objective}, I’m looking for one clear claim "
+            "and one specific support that shows you understand what the claim means."
+        )
+        if plan_action == "ASK_DEFINITION":
+            check = f"One check question: in one sentence, what does {objective} mean?"
+            work = f"Answer in one sentence with one reason, using this template: {mode_template}"
+        elif plan_action == "ASK_CONTRAST":
+            check = f"One check question: name two things in {objective} and one important difference between them."
+            work = "Write 2-3 sentences: two items, the difference, and one reason the difference matters."
+        elif plan_action == "ASK_APPLICATION":
+            check = f"One check question: how would you apply {objective} to a real situation?"
+            work = "Write 3-4 sentences: situation, what you’d do differently, and why."
+        elif plan_action == "RETRIEVAL_CHECK":
+            check = f"Quick recall: what’s the key point of {objective} in 10-15 words?"
+            work = "Write the recall answer, then one sentence explaining it."
+        else:
+            check = f"One check question: what is one concrete example (or consequence) of {objective}?"
+            work = f"Answer the check question using this template: {mode_template}"
+        next_step = "After you send it, I’ll tell you what to keep, what to fix, and then we’ll move to the next concept."
+        return _structured_stub_response(
+            mode=mode,
+            objective=objective,
+            context_line=context_line,
+            expected_shape=expected_shape,
+            feedback=feedback,
+            teach=teach,
+            check=check,
+            work=work,
+            done_when=done_when,
+            next_step=next_step,
+            learner_input=learner_input,
         )
 
     def evaluate_turn(
@@ -156,6 +287,26 @@ class OllamaLLMService:
     def select_mode(self, turn_brief: TurnBrief, message: str, signal: str | None) -> str:
         # Deterministic mode pre-selection preserves bounded foreground behavior.
         return self.fallback.select_mode(turn_brief, message, signal)
+
+    def plan_turn(
+        self,
+        mode: str,
+        turn_brief: TurnBrief,
+        message: str,
+        signal: str | None,
+    ) -> dict[str, Any]:
+        if signal == "FATIGUE":
+            return self.fallback.plan_turn(mode, turn_brief, message, signal)
+        try:
+            raw = self._ollama_generate(
+                _prompt_plan(mode, turn_brief, message, signal),
+                system=_system_plan(),
+            )
+            parsed = _parse_json_dict(raw)
+            return _validate_plan(parsed, fallback=self.fallback.plan_turn(mode, turn_brief, message, signal))
+        except Exception:
+            logger.exception("Ollama planning failed; falling back to stub planning")
+            return self.fallback.plan_turn(mode, turn_brief, message, signal)
 
     def generate_tutor_response(
         self,
@@ -294,6 +445,27 @@ class OpenAILLMService:
     def select_mode(self, turn_brief: TurnBrief, message: str, signal: str | None) -> str:
         # Deterministic mode pre-selection preserves bounded foreground behavior.
         return self.fallback.select_mode(turn_brief, message, signal)
+
+    def plan_turn(
+        self,
+        mode: str,
+        turn_brief: TurnBrief,
+        message: str,
+        signal: str | None,
+    ) -> dict[str, Any]:
+        if signal == "FATIGUE":
+            return self.fallback.plan_turn(mode, turn_brief, message, signal)
+        try:
+            raw = self._chat_completion(
+                system=_system_plan(),
+                prompt=_prompt_plan(mode, turn_brief, message, signal),
+                json_mode=True,
+            )
+            parsed = _parse_json_dict(raw)
+            return _validate_plan(parsed, fallback=self.fallback.plan_turn(mode, turn_brief, message, signal))
+        except Exception:
+            logger.exception("OpenAI planning failed; falling back to stub planning")
+            return self.fallback.plan_turn(mode, turn_brief, message, signal)
 
     def generate_tutor_response(
         self,
@@ -483,64 +655,269 @@ def _parse_json_dict(text: str) -> dict[str, Any]:
     return parsed
 
 
+def _system_plan() -> str:
+    return (
+        "You are a teaching strategist. Return strict JSON only: a single JSON object, no prose. "
+        "Choose the next micro-action for the tutor that will best move the learner forward without repetition."
+    )
+
+
+def _validate_plan(parsed: dict[str, Any], *, fallback: dict[str, Any]) -> dict[str, Any]:
+    action = str(parsed.get("action") or "").strip().upper()
+    if action not in ALLOWED_TUTOR_ACTIONS:
+        return fallback
+    subtopic = parsed.get("subtopic")
+    if subtopic is not None and not isinstance(subtopic, str):
+        subtopic = None
+    rationale = parsed.get("rationale")
+    if rationale is not None and not isinstance(rationale, str):
+        rationale = None
+    return {"action": action, "subtopic": subtopic, "rationale": rationale}
+
+
+def _prompt_plan(mode: str, turn_brief: TurnBrief, message: str, signal: str | None) -> str:
+    objective = _objective_label(turn_brief)
+    domain = (turn_brief.domain_name or "").strip() or "Unknown Domain"
+    recent = [f"{turn.role}: {turn.content}" for turn in turn_brief.recent_dialogue]
+    recent_block = "\n".join(recent) if recent else "(none)"
+    contract_block = _format_contract_block(turn_brief.response_contract or {})
+    cognitive_style = (turn_brief.cognitive_style or "mixed").strip()
+
+    # Keep this small: the goal is to pick a micro-action, not write the lesson.
+    return (
+        "Return JSON with keys: action, subtopic, rationale.\n"
+        f"Allowed action values: {sorted(ALLOWED_TUTOR_ACTIONS)}.\n"
+        "Rules:\n"
+        "- Pick ONE action that reduces repetition and targets the learner's weakest point.\n"
+        "- Prefer variety: do not pick the same action as the last tutor turn if recent dialogue shows repetition.\n"
+        "- subtopic is optional (string). If present, it should be a short noun phrase aligned to the Objective.\n"
+        "\n"
+        f"Mode: {mode}\n"
+        f"Domain: {domain}\n"
+        f"Objective: {objective}\n"
+        f"Fatigue signal: {signal or 'NONE'}\n"
+        f"Response contract:\n{contract_block}\n"
+        f"Learner cognitive-style brief:\n{cognitive_style}\n"
+        f"Learner message: {message or '(empty)'}\n"
+        f"Recent dialogue:\n{recent_block}\n"
+    )
+
+
 
 def _system_generate() -> str:
     return (
-        "You are a deterministic tutoring assistant. Keep responses concise, specific, and instructional. "
+        "You are a practical tutor. Sound human and teacher-like: warm, direct, and conversational. "
+        "Explain briefly before assigning work. Avoid robotic phrasing, but stay concise and specific. "
         "Do not include scoring math."
     )
 
 
 
 def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str | None) -> str:
-    objective = str(turn_brief.current_objective) if turn_brief.current_objective else "current concept"
+    objective = _objective_label(turn_brief)
+    domain = (turn_brief.domain_name or "").strip() or "Unknown Domain"
     recent = [f"{turn.role}: {turn.content}" for turn in turn_brief.recent_dialogue]
-    recent_block = "\\n".join(recent) if recent else "(none)"
+    recent_block = "\n".join(recent) if recent else "(none)"
     subject_context = turn_brief.subject_context or "(none)"
     cognitive_style = turn_brief.cognitive_style.strip() or "mixed"
     response_contract = turn_brief.response_contract or {}
     contract_block = _format_contract_block(response_contract)
+    plan_block = "(none)"
+    if isinstance(turn_brief.tutor_plan, dict) and turn_brief.tutor_plan:
+        try:
+            plan_block = json.dumps(turn_brief.tutor_plan, ensure_ascii=True)
+        except Exception:
+            plan_block = "(unavailable)"
     mode_template = _mode_template_line(mode)
     expected_shape = _expected_response_shape(turn_brief) or "short explanation"
 
+    normalized_objective = (objective or "").lower()
+    subtopic_menu = ""
+    subtopic_options: list[str] = []
+    if "core foundations" in normalized_objective:
+        subtopic_options = [
+            "anicca (impermanence)",
+            "dukkha (suffering/unsatisfactoriness)",
+            "anatta (non-self)",
+            "Four Noble Truths",
+            "Noble Eightfold Path",
+            "dependent origination (paticcasamuppada)",
+        ]
+        subtopic_menu = (
+            "Subtopic menu (pick ONE and avoid repeating the last turn): "
+            + ", ".join(subtopic_options)
+            + "."
+        )
+    elif "historical development" in normalized_objective:
+        subtopic_options = [
+            "early Buddhist councils",
+            "early schools and schisms",
+            "canon formation and transmission",
+            "rise of Mahayana (key ideas and dates)",
+            "development of Vajrayana",
+            "monastic institutions over time",
+        ]
+        subtopic_menu = (
+            "Subtopic menu (pick ONE and avoid repeating the last turn): "
+            + ", ".join(subtopic_options)
+            + "."
+        )
+    elif "regional perspectives" in normalized_objective:
+        subtopic_options = [
+            "Sri Lanka and Theravada",
+            "Southeast Asia",
+            "China (Chan)",
+            "Korea",
+            "Japan (Zen/Pure Land)",
+            "Tibet (Gelug/Nyingma)",
+        ]
+        subtopic_menu = (
+            "Subtopic menu (pick ONE and avoid repeating the last turn): "
+            + ", ".join(subtopic_options)
+            + "."
+        )
+
+    recent_text = f"{message or ''}\n{recent_block}".lower()
+    last_subtopic = None
+    keyword_map = {
+        "council": "early Buddhist councils",
+        "councils": "early Buddhist councils",
+        "schism": "early schools and schisms",
+        "schools": "early schools and schisms",
+        "sect": "early schools and schisms",
+        "canon": "canon formation and transmission",
+        "pali": "canon formation and transmission",
+        "tripitaka": "canon formation and transmission",
+        "mahayana": "rise of Mahayana (key ideas and dates)",
+        "bodhisattva": "rise of Mahayana (key ideas and dates)",
+        "vajrayana": "development of Vajrayana",
+        "tantra": "development of Vajrayana",
+        "monastic": "monastic institutions over time",
+        "sangha": "monastic institutions over time",
+        "anicca": "anicca (impermanence)",
+        "dukkha": "dukkha (suffering/unsatisfactoriness)",
+        "anatta": "anatta (non-self)",
+        "eightfold": "Noble Eightfold Path",
+        "four noble": "Four Noble Truths",
+        "dependent origination": "dependent origination (paticcasamuppada)",
+        "sri lanka": "Sri Lanka and Theravada",
+        "theravada": "Sri Lanka and Theravada",
+        "chan": "China (Chan)",
+        "china": "China (Chan)",
+        "korea": "Korea",
+        "japan": "Japan (Zen/Pure Land)",
+        "tibet": "Tibet (Gelug/Nyingma)",
+        "zen": "Japan (Zen/Pure Land)",
+    }
+    for needle, topic in keyword_map.items():
+        if needle in recent_text:
+            last_subtopic = topic
+            break
+
+    subtopic_target = None
+    if subtopic_options:
+        for option in subtopic_options:
+            if option != last_subtopic:
+                subtopic_target = option
+                break
+        subtopic_target = subtopic_target or subtopic_options[0]
+
     mode_instruction = (
-        f"Mode template guidance: {mode_template}\\n"
+        f"Mode template guidance: {mode_template}\n"
         "Use this template explicitly in the tutor task."
     )
     bootstrap_instruction = ""
-    output_shape_instruction = (
-        "Begin your response with 'Expected response shape: ...' using the contract details."
+    output_shape_instruction = "Use the response contract details exactly."
+    section_template = (
+        "Use EXACT section headings in this order:\n"
+        "Expected response shape: ...\n"
+        "Feedback: ...\n"
+        "Teach: ...\n"
+        "Check: ...\n"
+        "Work: ...\n"
+        "Done when:\n- ...\n- ...\n"
+        "Next: ...\n"
     )
     style_instruction = (
         "Cognitive-style brief: treat it as binding and reflect it directly in your task framing."
     )
+    tone_instruction = (
+        "Tone: teacher-like and conversational. Give ideas a little room to breathe, "
+        "use natural transitions, and avoid robotic command chains."
+    )
+    alignment_instruction = (
+        "Objective alignment (strict): The ONLY allowed topic for this turn is the Objective above. "
+        "Do not drift to a different concept name (e.g., do not keep talking about anicca if the objective is "
+        "Historical Development). If the learner message mentions an earlier subtopic, acknowledge it briefly in Feedback "
+        "then pivot back to the Objective. "
+        "If recent dialogue already used a subtopic (e.g., anicca), pick a different subtopic from the menu below."
+    )
+    rotation_instruction = ""
+    if subtopic_target:
+        rotation_instruction = (
+            f"Subtopic target for this turn: {subtopic_target}. "
+            "Stay on this subtopic unless the learner explicitly asks a different one. "
+            "If the learner keeps answering about the previous subtopic, acknowledge briefly then redirect."
+        )
+    anti_overanswer_instruction = (
+        "Do NOT write the learner's answer for them. "
+        "Teach should be 1-3 sentences that explain a mechanism or distinction, not a full worked response. "
+        "Check must be exactly one question sentence. "
+        "Work must be exactly one instruction sentence, and it must not simply restate the Check."
+    )
+    subtopic_block = f"{subtopic_menu}\n" if subtopic_menu else ""
     if signal == "BOOTSTRAP":
         bootstrap_instruction = (
             "This is the first tutor message in a new session. "
             "Do not mention missing learner input. "
-            f"Give one concise opening prompt/question to start the lesson, and set a clear first expectation: {expected_shape}."
+            "Set up the first learning cycle with a clear teach/check/work sequence. "
+            f"Set a clear first expectation: {expected_shape}. "
+            "Ground all content in the Domain and Objective below; do not use generic stock examples unrelated to them. "
+            "Teach must explain one mechanism only (1-2 sentences). "
+            "Feedback must be '(none yet; this is your first prompt)'. "
+            "Check must be exactly one question sentence. "
+            "Work must be a direct instruction (not a re-explanation). "
+            "Done when must have no more than 2 bullets."
         )
     elif signal == "FATIGUE":
-        output_shape_instruction = (
-            "Do not enforce the full contract; downshift to one short step with low load."
+        output_shape_instruction = "Downshift load: keep each section short and low-friction."
+        section_template = (
+            "Use EXACT section headings in this order:\n"
+            "Expected response shape: one short sentence\n"
+            "Feedback: one supportive line\n"
+            "Teach: one short teaching line\n"
+            "Check: one low-load check question\n"
+            "Work: one short constrained task\n"
+            "Done when:\n- one claim\n- one reason\n"
+            "Next: one calming next step\n"
         )
 
     return (
-        f"Mode: {mode}\\n"
-        f"Objective: {objective}\\n"
-        f"Demand level: {turn_brief.demand_level}\\n"
-        f"Response contract:\\n{contract_block}\\n"
-        f"Learner cognitive-style brief:\\n{cognitive_style}\\n"
-        f"Subject context:\\n{subject_context}\\n"
-        f"Fatigue signal: {signal or 'NONE'}\\n"
-        f"Learner message: {message or '(empty)'}\\n"
-        f"Recent dialogue:\\n{recent_block}\\n\\n"
-        f"{mode_instruction}\\n"
-        f"{output_shape_instruction}\\n"
-        f"{style_instruction}\\n"
-        f"{bootstrap_instruction}\\n"
-        "Write one tutor response that: (1) advances the objective, (2) is clear and short, "
-        "(3) uses the mode template, (4) ends with a concrete next check or prompt."
+        f"Mode: {mode}\n"
+        f"Domain: {domain}\n"
+        f"Objective: {objective}\n"
+        f"Demand level: {turn_brief.demand_level}\n"
+        f"Tutor plan (must follow): {plan_block}\n"
+        f"Response contract:\n{contract_block}\n"
+        f"Learner cognitive-style brief:\n{cognitive_style}\n"
+        f"Subject context:\n{subject_context}\n"
+        f"Fatigue signal: {signal or 'NONE'}\n"
+        f"Learner message: {message or '(empty)'}\n"
+        f"Recent dialogue:\n{recent_block}\n\n"
+        f"{mode_instruction}\n"
+        f"{section_template}\n"
+        "Feedback requirements: give 1-2 sentences responding to the learner message specifically. "
+        "Do not restate the question; say what was good, what was missing, and one concrete fix.\n"
+        f"{alignment_instruction}\n"
+        f"{rotation_instruction}\n"
+        f"{subtopic_block}"
+        f"{anti_overanswer_instruction}\n"
+        f"{output_shape_instruction}\n"
+        f"{tone_instruction}\n"
+        f"{style_instruction}\n"
+        f"{bootstrap_instruction}\n"
+        "Write one tutor response that: (1) advances the objective, (2) teaches and assigns work, "
+        "(3) uses all required sections exactly, (4) stays efficient but human-sounding."
     )
 
 
@@ -787,3 +1164,53 @@ def _format_contract_block(contract: dict[str, Any]) -> str:
         f"required_elements={required_text}\n"
         f"prompt_hint={hint_text}"
     )
+
+
+def _stub_done_when(turn_brief: TurnBrief) -> list[str]:
+    contract = turn_brief.response_contract or {}
+    elements = contract.get("required_elements")
+    if isinstance(elements, list):
+        normalized = [str(item).strip() for item in elements if str(item).strip()]
+        if normalized:
+            return normalized[:3]
+    return ["direct answer", "one supporting reason", "follow target length"]
+
+
+def _structured_stub_response(
+    *,
+    mode: str,
+    objective: str,
+    context_line: str,
+    expected_shape: str,
+    feedback: str | None,
+    teach: str,
+    check: str,
+    work: str,
+    done_when: list[str],
+    next_step: str,
+    learner_input: str | None = None,
+) -> str:
+    lines = [f"Mode: {mode}. Objective: {objective}."]
+    if context_line:
+        lines.append(f"Context: {context_line}")
+    lines.append(f"Expected response shape: {expected_shape}.")
+    if feedback is not None:
+        lines.append(f"Feedback: {feedback}")
+    if learner_input is not None:
+        lines.append(f"You wrote: {learner_input}")
+    lines.append(f"Teach: {teach}")
+    lines.append(f"Check: {check}")
+    lines.append(f"Work: {work}")
+    lines.append("Done when:")
+    for item in done_when[:2]:
+        lines.append(f"- {item}")
+    lines.append(f"Next: {next_step}")
+    return "\n".join(lines)
+
+
+def _objective_label(turn_brief: TurnBrief) -> str:
+    if turn_brief.current_objective_name and turn_brief.current_objective_name.strip():
+        return turn_brief.current_objective_name.strip()
+    if turn_brief.current_objective is not None:
+        return str(turn_brief.current_objective)
+    return "current concept"

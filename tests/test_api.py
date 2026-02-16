@@ -86,6 +86,38 @@ def test_submit_rejects_when_session_not_ready(configured_app, monkeypatch) -> N
     assert response.json()["detail"] == "Session status is not READY"
 
 
+def test_root_prefers_vue_build_when_available(configured_app, monkeypatch, tmp_path) -> None:
+    legacy = tmp_path / "legacy.html"
+    vue = tmp_path / "vue.html"
+    legacy.write_text("LEGACY UI", encoding="utf-8")
+    vue.write_text("VUE UI", encoding="utf-8")
+
+    monkeypatch.setattr(main, "LEGACY_INDEX_PATH", legacy)
+    monkeypatch.setattr(main, "VUE_INDEX_PATH", vue)
+
+    with TestClient(configured_app) as client:
+        response = client.get("/")
+
+    assert response.status_code == 200
+    assert "VUE UI" in response.text
+
+
+def test_legacy_route_always_serves_legacy_ui(configured_app, monkeypatch, tmp_path) -> None:
+    legacy = tmp_path / "legacy.html"
+    vue = tmp_path / "vue.html"
+    legacy.write_text("LEGACY UI", encoding="utf-8")
+    vue.write_text("VUE UI", encoding="utf-8")
+
+    monkeypatch.setattr(main, "LEGACY_INDEX_PATH", legacy)
+    monkeypatch.setattr(main, "VUE_INDEX_PATH", vue)
+
+    with TestClient(configured_app) as client:
+        response = client.get("/legacy")
+
+    assert response.status_code == 200
+    assert "LEGACY UI" in response.text
+
+
 def test_submit_streams_expected_events(configured_app, monkeypatch) -> None:
     session_id = uuid4()
     concept_id = UUID("10000000-0000-0000-0000-000000000001")
@@ -138,6 +170,11 @@ def test_submit_streams_expected_events(configured_app, monkeypatch) -> None:
     assert "event: tutor_chunk" in body
     assert "event: tutor_complete" in body
     assert "event: status_update" in body
+    # SSE frames must not contain bare payload lines (each line must be prefixed).
+    for line in body.splitlines():
+        if not line:
+            continue
+        assert line.startswith(("event:", "data:", ":"))
     assert "data: EVALUATING" in body
 
 

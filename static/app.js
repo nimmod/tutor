@@ -19,6 +19,7 @@ let profileLoaded = false;
 const statusBadge = document.getElementById("statusBadge");
 const domainNameEl = document.getElementById("domainName");
 const activeModeEl = document.getElementById("activeMode");
+const tutorActionEl = document.getElementById("tutorAction");
 const objectiveNameEl = document.getElementById("objectiveName");
 const outputEl = document.getElementById("tutorOutput");
 const messageInput = document.getElementById("messageInput");
@@ -196,6 +197,20 @@ function fmtPct(value) {
   return `${Math.round((Number(value) || 0) * 100)}%`;
 }
 
+function fmtTutorAction(value) {
+  if (!value) return "-";
+  const normalized = String(value).trim().toUpperCase();
+  const map = {
+    ASK_DEFINITION: "Definition",
+    ASK_EXAMPLE: "Example",
+    ASK_CONTRAST: "Contrast",
+    ASK_APPLICATION: "Apply",
+    RETRIEVAL_CHECK: "Recall",
+    RETEACH: "Reteach"
+  };
+  return map[normalized] || normalized;
+}
+
 function setSelectValueSafe(selectEl, value, fallback) {
   const allValues = Array.from(selectEl.options).map((option) => option.value);
   selectEl.value = allValues.includes(value) ? value : fallback;
@@ -304,6 +319,7 @@ async function refreshState() {
     const state = await response.json();
     domainNameEl.textContent = state.domain_name;
     activeModeEl.textContent = state.active_mode;
+    if (tutorActionEl) tutorActionEl.textContent = fmtTutorAction(state.tutor_action);
     objectiveNameEl.textContent = state.objective_concept_name || "-";
     objectiveMasteryEl.textContent = fmtPct(state.objective_mastery);
     const prereqs = (state.prerequisite_masteries || []).map(fmtPct);

@@ -39,4 +39,8 @@ class SSEBroker:
             body = data
         else:
             body = json.dumps(data)
-        return f"event: {event}\ndata: {body}\n\n"
+
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
+        data_lines = body.split("\n")
+        framed = "\n".join(f"data: {line}" for line in data_lines)
+        return f"event: {event}\n{framed}\n\n"

@@ -22,10 +22,29 @@ Deterministic FastAPI implementation of the V0 handoff docs.
      - `export OLLAMA_MODEL='llama3.1:8b'`
 4. Apply schema:
    - `make db-init`
-5. Start app:
+5. Build frontend bundle (served by FastAPI at `/`):
+   - `make frontend-build`
+6. Start app:
    - `make run`
-6. Open:
+7. Open:
    - `http://127.0.0.1:8000/`
+   - legacy UI fallback: `http://127.0.0.1:8000/legacy`
+
+## Vue Frontend
+
+- The app serves the built Vue bundle from `frontend-vue/dist` at `/`.
+- If the Vue bundle is missing, `/` falls back to the legacy static UI.
+- The legacy UI is always available at `/legacy`.
+- Migrated flow in this preview:
+  - learner identity (`Create User`, `Load User by API key`, `Reset User`)
+  - learner profile load/save (`age_band`, `ability_level`, `writing_fluency`, `cognitive_style`)
+- Run it:
+  - `make frontend-install`
+  - `make frontend-dev`
+  - open `http://127.0.0.1:5173/`
+- Vite dev server proxies API calls to `http://127.0.0.1:8000` by default.
+- To point at a different backend:
+  - `cd frontend-vue && BACKEND_URL='http://127.0.0.1:8000' npm run dev`
 
 ## Identity Model
 

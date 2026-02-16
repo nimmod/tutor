@@ -24,6 +24,9 @@ WRITING_FLUENCY_OPTIONS = {"emerging", "developing", "proficient", "advanced"}
 DEFAULT_TRACK_NAME = "Foundations"
 DEFAULT_TRACK_DESCRIPTION = "Implicit default track for single-track sessions."
 
+PREREQ_MASTERY_THRESHOLD = 0.7
+CONCEPT_MASTERY_TARGET = 0.75
+
 def _seed_concept_id(subject_id: UUID, concept_key: str) -> UUID:
     return uuid5(subject_id, concept_key)
 
@@ -827,12 +830,53 @@ async def bootstrap_default_session(
 async def fetch_session(conn: asyncpg.Connection, session_id: UUID) -> asyncpg.Record | None:
     return await conn.fetchrow(
         """
-        SELECT session_id, user_id, domain_id, status, active_mode, objective_concept_id, version, diagnostic_task_count
+        SELECT
+            session_id,
+            user_id,
+            domain_id,
+            status,
+            active_mode,
+            objective_concept_id,
+            version,
+            diagnostic_task_count,
+            last_tutor_action,
+            last_tutor_subtopic,
+            last_tutor_rationale
         FROM session_state
         WHERE session_id = $1
         """,
         session_id,
     )
+
+
+async def set_session_tutor_plan(
+    pool: asyncpg.Pool,
+    *,
+    session_id: UUID,
+    action: str | None,
+    subtopic: str | None,
+    rationale: str | None,
+) -> None:
+    # Best-effort: plan is for UI/debugging. Keep within a single UPDATE.
+    normalized_action = (action or "").strip().upper() or None
+    normalized_subtopic = subtopic.strip() if isinstance(subtopic, str) and subtopic.strip() else None
+    normalized_rationale = rationale.strip() if isinstance(rationale, str) and rationale.strip() else None
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE session_state
+            SET last_tutor_action = $2,
+                last_tutor_subtopic = $3,
+                last_tutor_rationale = $4,
+                updated_at = NOW()
+            WHERE session_id = $1
+            """,
+            session_id,
+            normalized_action,
+            normalized_subtopic,
+            normalized_rationale,
+        )
 
 
 async def fetch_learner_profile(
@@ -1011,6 +1055,7 @@ async def fetch_state_response(pool: asyncpg.Pool, session_id: UUID) -> SessionS
             objective_mastery=objective_mastery,
             prerequisite_masteries=prerequisite_masteries,
             retrieval_indicator=retrieval_indicator,
+            tutor_action=session.get("last_tutor_action"),
             version=session["version"],
         )
 
@@ -1037,6 +1082,12 @@ async def build_turn_brief(
         mastery = _as_dict(learner["mastery"] if learner else {})
 
         objective_id = session["objective_concept_id"]
+        objective_name = None
+        if objective_id is not None:
+            objective_name = await conn.fetchval(
+                "SELECT name FROM concepts WHERE id = $1",
+                objective_id,
+            )
         prereqs = await conn.fetch(
             """
             SELECT parent_id
@@ -1149,11 +1200,13 @@ async def build_turn_brief(
                 )
 
         return TurnBrief(
+            domain_name=domain_name,
             age_band=profile.age_band,
             ability_level=profile.ability_level,
             writing_fluency=profile.writing_fluency,
             cognitive_style=profile.cognitive_style,
             current_objective=objective_id,
+            current_objective_name=objective_name,
             active_mode=session["active_mode"],
             subject_context=subject_context,
             mastery_snapshot=mastery_snapshot,
@@ -1233,6 +1286,7 @@ async def apply_background_updates(
     session_id: UUID,
     selected_mode: str,
     evaluation: EvaluationResult,
+    tutor_plan: dict[str, Any] | None = None,
     mastery_decay_lambda: float,
     mastery_alpha: float,
     skip_mastery_update: bool,
@@ -1276,6 +1330,18 @@ async def apply_background_updates(
                     }
                     await _update_retrieval(conn, session["user_id"], concept_id, evaluation.outcome, now)
 
+            # Advance the session objective when the evaluator recommends it.
+            new_objective_id = objective_id
+            if objective_id is None:
+                new_objective_id = await _select_initial_objective(conn, session["domain_id"], mastery)
+            elif (not skip_mastery_update) and evaluation.suggested_next_action == "ADVANCE":
+                new_objective_id = await _select_next_objective(
+                    conn,
+                    domain_id=session["domain_id"],
+                    mastery=mastery,
+                    current_objective_id=objective_id,
+                )
+
             for concept_id in exercised:
                 retry_count = await conn.fetchval(
                     """
@@ -1315,11 +1381,15 @@ async def apply_background_updates(
                         learner_message_chars,
                         tutor_response_chars,
                         fatigue_signal,
-                        retry_count
+                        retry_count,
+                        tutor_plan_action,
+                        tutor_plan_subtopic,
+                        tutor_plan_rationale
                     ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                         $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23, $24, $25
+                        $19, $20, $21, $22, $23, $24, $25, $26,
+                        $27, $28
                     )
                     """,
                     session["user_id"],
@@ -1347,6 +1417,9 @@ async def apply_background_updates(
                     tutor_response_chars,
                     fatigue_signal,
                     retry_count,
+                    (str(tutor_plan.get("action")).strip().upper() if isinstance(tutor_plan, dict) and tutor_plan.get("action") else None),
+                    (str(tutor_plan.get("subtopic")).strip() if isinstance(tutor_plan, dict) and tutor_plan.get("subtopic") else None),
+                    (str(tutor_plan.get("rationale")).strip() if isinstance(tutor_plan, dict) and tutor_plan.get("rationale") else None),
                 )
 
             await conn.execute(
@@ -1416,6 +1489,7 @@ async def apply_background_updates(
                 SET status = 'READY',
                     active_mode = $2,
                     diagnostic_task_count = $3,
+                    objective_concept_id = $4,
                     version = version + 1,
                     updated_at = NOW()
                 WHERE session_id = $1
@@ -1423,6 +1497,7 @@ async def apply_background_updates(
                 session_id,
                 new_mode,
                 diagnostic_count,
+                new_objective_id,
             )
 
 
@@ -1624,6 +1699,119 @@ def _as_dict(value: Any) -> dict[str, Any]:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+async def _fetch_domain_graph(
+    conn: asyncpg.Connection,
+    domain_id: UUID,
+) -> tuple[list[UUID], dict[UUID, set[UUID]], dict[UUID, set[UUID]]]:
+    concept_rows = await conn.fetch(
+        """
+        SELECT id
+        FROM concepts
+        WHERE domain_id = $1
+        ORDER BY created_at ASC, id ASC
+        """,
+        domain_id,
+    )
+    ordered_ids = [UUID(str(row["id"])) for row in concept_rows]
+    parents: dict[UUID, set[UUID]] = {cid: set() for cid in ordered_ids}
+    children: dict[UUID, set[UUID]] = {cid: set() for cid in ordered_ids}
+    if not ordered_ids:
+        return [], parents, children
+
+    edge_rows = await conn.fetch(
+        """
+        SELECT e.parent_id, e.child_id
+        FROM concept_edges AS e
+        JOIN concepts AS p ON p.id = e.parent_id
+        JOIN concepts AS c ON c.id = e.child_id
+        WHERE p.domain_id = $1
+          AND c.domain_id = $1
+        """,
+        domain_id,
+    )
+    for row in edge_rows:
+        parent_id = UUID(str(row["parent_id"]))
+        child_id = UUID(str(row["child_id"]))
+        if parent_id in parents and child_id in parents:
+            parents[child_id].add(parent_id)
+            children[parent_id].add(child_id)
+    return ordered_ids, parents, children
+
+
+def _is_unlocked(
+    concept_id: UUID,
+    *,
+    parents: dict[UUID, set[UUID]],
+    mastery: dict[str, Any],
+    prereq_threshold: float = PREREQ_MASTERY_THRESHOLD,
+) -> bool:
+    prereqs = parents.get(concept_id) or set()
+    return all(_mastery_value(mastery, prereq_id) >= prereq_threshold for prereq_id in prereqs)
+
+
+def _choose_next_objective_id(
+    *,
+    ordered_ids: list[UUID],
+    parents: dict[UUID, set[UUID]],
+    children: dict[UUID, set[UUID]],
+    mastery: dict[str, Any],
+    current_objective_id: UUID | None,
+    target_mastery: float = CONCEPT_MASTERY_TARGET,
+) -> UUID | None:
+    if not ordered_ids:
+        return None
+
+    index = {cid: idx for idx, cid in enumerate(ordered_ids)}
+
+    unlocked = [cid for cid in ordered_ids if _is_unlocked(cid, parents=parents, mastery=mastery)]
+    candidates = [cid for cid in unlocked if _mastery_value(mastery, cid) < target_mastery]
+    if not candidates:
+        # Everything is above target; keep the current objective if set, otherwise use the first concept.
+        return current_objective_id or ordered_ids[0]
+
+    if current_objective_id is not None:
+        child_options = [
+            cid for cid in children.get(current_objective_id, set()) if cid in candidates
+        ]
+        if child_options:
+            return min(child_options, key=lambda cid: index.get(cid, 10**9))
+
+    return min(candidates, key=lambda cid: (_mastery_value(mastery, cid), index.get(cid, 10**9)))
+
+
+async def _select_initial_objective(
+    conn: asyncpg.Connection,
+    domain_id: UUID,
+    mastery: dict[str, Any],
+) -> UUID | None:
+    ordered_ids, parents, children = await _fetch_domain_graph(conn, domain_id)
+    return _choose_next_objective_id(
+        ordered_ids=ordered_ids,
+        parents=parents,
+        children=children,
+        mastery=mastery,
+        current_objective_id=None,
+    )
+
+
+async def _select_next_objective(
+    conn: asyncpg.Connection,
+    *,
+    domain_id: UUID,
+    mastery: dict[str, Any],
+    current_objective_id: UUID,
+) -> UUID:
+    ordered_ids, parents, children = await _fetch_domain_graph(conn, domain_id)
+    selected = _choose_next_objective_id(
+        ordered_ids=ordered_ids,
+        parents=parents,
+        children=children,
+        mastery=mastery,
+        current_objective_id=current_objective_id,
+    )
+    return selected or current_objective_id
 
 
 async def _update_retrieval(

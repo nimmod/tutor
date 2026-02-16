@@ -128,8 +128,17 @@ CREATE TABLE IF NOT EXISTS session_state (
     diagnostic_task_count INT NOT NULL DEFAULT 0,
     version INT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_tutor_action TEXT,
+    last_tutor_subtopic TEXT,
+    last_tutor_rationale TEXT,
     UNIQUE (user_id, domain_id)
 );
+ALTER TABLE session_state
+    ADD COLUMN IF NOT EXISTS last_tutor_action TEXT;
+ALTER TABLE session_state
+    ADD COLUMN IF NOT EXISTS last_tutor_subtopic TEXT;
+ALTER TABLE session_state
+    ADD COLUMN IF NOT EXISTS last_tutor_rationale TEXT;
 
 CREATE TABLE IF NOT EXISTS attempts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -158,6 +167,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     tutor_response_chars INT,
     fatigue_signal BOOLEAN NOT NULL DEFAULT FALSE,
     retry_count INT NOT NULL DEFAULT 0,
+    tutor_plan_action TEXT,
+    tutor_plan_subtopic TEXT,
+    tutor_plan_rationale TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE attempts
@@ -196,6 +208,12 @@ ALTER TABLE attempts
     ADD COLUMN IF NOT EXISTS fatigue_signal BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE attempts
     ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS tutor_plan_action TEXT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS tutor_plan_subtopic TEXT;
+ALTER TABLE attempts
+    ADD COLUMN IF NOT EXISTS tutor_plan_rationale TEXT;
 
 CREATE TABLE IF NOT EXISTS retrieval_queue (
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

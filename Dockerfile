@@ -1,3 +1,12 @@
+FROM node:20-slim AS frontend_build
+
+WORKDIR /frontend
+
+COPY frontend-vue/package.json frontend-vue/package-lock.json ./
+RUN npm ci
+COPY frontend-vue/ ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,6 +19,7 @@ COPY app ./app
 COPY scripts ./scripts
 COPY static ./static
 COPY sql ./sql
+COPY --from=frontend_build /frontend/dist ./frontend-vue/dist
 
 RUN pip install --no-cache-dir -e .
 

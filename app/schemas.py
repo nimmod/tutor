@@ -26,6 +26,7 @@ class SessionStateResponse(BaseModel):
     prerequisite_masteries: list[float] = Field(default_factory=list)
     retrieval_indicator: str = "No due review"
     writing_target: WritingTarget | None = None
+    tutor_action: str | None = None
     version: int
 
 
@@ -144,11 +145,13 @@ class DialogueTurn(BaseModel):
 
 
 class TurnBrief(BaseModel):
+    domain_name: str | None = None
     age_band: str
     ability_level: str = "intermediate"
     writing_fluency: str = "developing"
     cognitive_style: str = "mixed"
     current_objective: UUID | None
+    current_objective_name: str | None = None
     active_mode: str
     subject_context: str | None = None
     mastery_snapshot: dict[str, float]
@@ -161,6 +164,7 @@ class TurnBrief(BaseModel):
     fatigue_level: float
     demand_level: str = "L2"
     response_contract: dict[str, Any] | None = None
+    tutor_plan: dict[str, Any] | None = None
     recent_dialogue: list[DialogueTurn]
 
 
