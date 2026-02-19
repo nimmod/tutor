@@ -1,0 +1,8 @@
+version: 1.1.0
+status: locked_for_implementation
+locked_at: 2026-02-20T00:00:00Z
+file: docs/working/agent_io_contracts_v1.1.0_delta.md
+sha256: 3ee83a20b733c370d495d5882931d28c38e9a12a294c65923018a2ba69a2cd6c
+notes:
+  - Direct edits to agent_io_contracts_v1.1.0_delta.md are disallowed.
+  - Any changes require a new versioned agent I/O delta document.

@@ -1,0 +1,8 @@
+version: 1.0.1
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/scoring_model_v1.md
+sha256: 33c75a1f79893f564f8df9151f34e4c67c69204f686a5b186d3b7df8a8157f45
+notes:
+  - Direct edits to scoring_model_v1.md are disallowed.
+  - Any changes require a new versioned scoring model or delta document.
