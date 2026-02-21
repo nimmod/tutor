@@ -37,6 +37,67 @@ export function useTutorApi() {
     return response.json();
   }
 
+  async function listUsers() {
+    const response = await fetch("/auth/users");
+    await expectOk(response, "Could not load users from this instance.");
+    const payload = await response.json();
+    return Array.isArray(payload.users) ? payload.users : [];
+  }
+
+  async function listBuilderSessions(apiKey) {
+    const response = await fetch("/builder/sessions", { headers: authHeaders(apiKey) });
+    await expectOk(response, "Could not load content builder sessions.");
+    const payload = await response.json();
+    return Array.isArray(payload.sessions) ? payload.sessions : [];
+  }
+
+  async function createBuilderSession(apiKey, subject) {
+    const response = await fetch("/builder/sessions", {
+      method: "POST",
+      headers: authHeaders(apiKey, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ subject: subject || null }),
+    });
+    await expectOk(response, "Could not create content builder session.");
+    return response.json();
+  }
+
+  async function getBuilderSession(apiKey, sessionId) {
+    const response = await fetch(`/builder/sessions/${encodeURIComponent(sessionId)}`, {
+      headers: authHeaders(apiKey),
+    });
+    await expectOk(response, "Could not load content builder session.");
+    return response.json();
+  }
+
+  async function deleteBuilderSession(apiKey, sessionId) {
+    const response = await fetch(`/builder/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      headers: authHeaders(apiKey),
+    });
+    await expectOk(response, "Could not delete content builder session.");
+    return response.json();
+  }
+
+  async function postBuilderMessage(apiKey, sessionId, message) {
+    const response = await fetch(`/builder/sessions/${encodeURIComponent(sessionId)}/message`, {
+      method: "POST",
+      headers: authHeaders(apiKey, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ message }),
+    });
+    await expectOk(response, "Could not send builder message.");
+    return response.json();
+  }
+
+  async function postBuilderDecision(apiKey, sessionId, decision, notes = null) {
+    const response = await fetch(`/builder/sessions/${encodeURIComponent(sessionId)}/decision`, {
+      method: "POST",
+      headers: authHeaders(apiKey, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ decision, notes }),
+    });
+    await expectOk(response, "Could not apply builder decision.");
+    return response.json();
+  }
+
   async function listSubjects(apiKey) {
     const response = await fetch("/subjects", { headers: authHeaders(apiKey) });
     await expectOk(response, "Could not load subjects.");
@@ -106,6 +167,15 @@ export function useTutorApi() {
       headers: authHeaders(apiKey)
     });
     await expectOk(response, "Could not load session state.");
+    return response.json();
+  }
+
+  async function getSessionPipeline(apiKey, sessionId, limit = 20) {
+    const response = await fetch(
+      `/session/${encodeURIComponent(sessionId)}/pipeline?limit=${encodeURIComponent(String(limit))}`,
+      { headers: authHeaders(apiKey) }
+    );
+    await expectOk(response, "Could not load session pipeline snapshot.");
     return response.json();
   }
 
@@ -185,6 +255,13 @@ export function useTutorApi() {
   return {
     register,
     authMe,
+    listUsers,
+    listBuilderSessions,
+    createBuilderSession,
+    getBuilderSession,
+    deleteBuilderSession,
+    postBuilderMessage,
+    postBuilderDecision,
     listSubjects,
     createSubject,
     deleteSubject,
@@ -193,6 +270,7 @@ export function useTutorApi() {
     getProfile,
     patchProfile,
     getSessionState,
+    getSessionPipeline,
     submitStream,
     openStatusEvents,
     storage: {
