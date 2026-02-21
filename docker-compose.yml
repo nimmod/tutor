@@ -24,6 +24,7 @@ services:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/agentic_tutor
       ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
       LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_STRICT_FAILURES: ${LLM_STRICT_FAILURES:-false}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}

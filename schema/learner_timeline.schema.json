@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentic-tutor.local/schema/learner_timeline.schema.json",
+  "title": "LearnerTimeline",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "learner_id",
+    "curriculum_id",
+    "current_curriculum_version",
+    "events",
+    "traces"
+  ],
+  "properties": {
+    "learner_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "curriculum_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "current_curriculum_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    },
+    "traces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/trace"
+      }
+    }
+  },
+  "$defs": {
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "sequence_no",
+        "timestamp",
+        "learner_id",
+        "curriculum_id",
+        "curriculum_version_at_event",
+        "event_type",
+        "evidence"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sequence_no": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "learner_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "curriculum_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "curriculum_version_at_event": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "event_type": {
+          "type": "string",
+          "enum": [
+            "attempt",
+            "hint",
+            "skip",
+            "bridge",
+            "reflection",
+            "correction"
+          ]
+        },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event_type": {
+                "const": "correction"
+              }
+            },
+            "required": [
+              "event_type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "type": "object",
+                "required": [
+                  "correction_type",
+                  "target_event_id"
+                ],
+                "properties": {
+                  "correction_type": {
+                    "type": "string",
+                    "enum": [
+                      "duplicate",
+                      "evidence_override",
+                      "scoring_error",
+                      "administrative"
+                    ]
+                  },
+                  "target_event_id": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "required": [
+              "node_id"
+            ]
+          }
+        }
+      ]
+    },
+    "trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trace_id",
+        "timestamp",
+        "learner_id",
+        "curriculum_id",
+        "curriculum_version",
+        "projection_version",
+        "projection_components",
+        "view_basis"
+      ],
+      "properties": {
+        "trace_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "learner_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "curriculum_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "curriculum_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "projection_version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+        },
+        "projection_components": {
+          "type": "object",
+          "required": [
+            "scoring_model_version"
+          ],
+          "properties": {
+            "scoring_model_version": {
+              "type": "string",
+              "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+            }
+          },
+          "additionalProperties": true
+        },
+        "view_basis": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "curriculum_version",
+            "last_event_sequence_no",
+            "as_of"
+          ],
+          "properties": {
+            "curriculum_version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "last_event_sequence_no": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "as_of": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        }
+      }
+    }
+  }
+}

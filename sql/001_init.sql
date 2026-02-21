@@ -232,9 +232,170 @@ CREATE TABLE IF NOT EXISTS dialogue_turns (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS learning_content_units (
+    content_unit_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    curriculum_id TEXT NOT NULL,
+    curriculum_version INT NOT NULL CHECK (curriculum_version >= 1),
+    node_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('learn', 'practice', 'check', 'reflect', 'bridge')),
+    locale TEXT NOT NULL DEFAULT 'en-US',
+    readability_profile TEXT NOT NULL DEFAULT 'default_13',
+    content_version INT NOT NULL CHECK (content_version >= 1),
+    status TEXT NOT NULL CHECK (status IN ('draft', 'validated', 'approved', 'published', 'retired')),
+    body JSONB NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    provenance JSONB NOT NULL DEFAULT '{}'::jsonb,
+    integrity JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published_at TIMESTAMPTZ,
+    retired_at TIMESTAMPTZ,
+    UNIQUE (curriculum_id, curriculum_version, node_id, mode, locale, readability_profile, content_version)
+);
+
+CREATE TABLE IF NOT EXISTS learning_content_generation_runs (
+    generation_run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_id TEXT NOT NULL UNIQUE,
+    curriculum_id TEXT NOT NULL,
+    curriculum_version INT NOT NULL CHECK (curriculum_version >= 1),
+    node_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('learn', 'practice', 'check', 'reflect', 'bridge')),
+    locale TEXT NOT NULL,
+    readability_profile TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'blocked', 'failed')),
+    diagnostics JSONB NOT NULL DEFAULT '{}'::jsonb,
+    request_payload JSONB NOT NULL,
+    response_payload JSONB NOT NULL,
+    content_unit_id UUID REFERENCES learning_content_units(content_unit_id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS learning_content_validation_runs (
+    validation_run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    content_unit_id UUID NOT NULL REFERENCES learning_content_units(content_unit_id) ON DELETE CASCADE,
+    gate TEXT NOT NULL CHECK (gate IN ('deterministic', 'quality', 'safety')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('passed', 'failed', 'warning')),
+    errors JSONB NOT NULL DEFAULT '[]'::jsonb,
+    warnings JSONB NOT NULL DEFAULT '[]'::jsonb,
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS runtime_turn_telemetry (
+    id BIGSERIAL PRIMARY KEY,
+    turn_id TEXT NOT NULL UNIQUE,
+    session_id UUID,
+    learner_id UUID,
+    curriculum_id UUID,
+    mode TEXT,
+    status TEXT NOT NULL CHECK (status IN ('response', 'error')),
+    error_code TEXT,
+    turn_latency_ms INT CHECK (turn_latency_ms >= 0),
+    agent_latencies JSONB NOT NULL DEFAULT '{}'::jsonb,
+    navigator_fallback_used BOOLEAN NOT NULL DEFAULT FALSE,
+    legality_reject BOOLEAN NOT NULL DEFAULT FALSE,
+    safety_rewrite_attempts INT NOT NULL DEFAULT 0 CHECK (safety_rewrite_attempts >= 0),
+    safety_rewrite_final_pass BOOLEAN,
+    replay_validation_failure BOOLEAN NOT NULL DEFAULT FALSE,
+    degradation_level INT NOT NULL DEFAULT 0 CHECK (degradation_level >= 0 AND degradation_level <= 3),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE runtime_turn_telemetry
+ADD COLUMN IF NOT EXISTS degradation_level INT NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS migration_artifacts (
+    artifact_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    artifact_type TEXT NOT NULL,
+    batch_key TEXT,
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS curriculum_specs (
+    curriculum_id TEXT NOT NULL,
+    curriculum_version INT NOT NULL CHECK (curriculum_version >= 1),
+    spec_version TEXT NOT NULL,
+    source_format TEXT NOT NULL CHECK (source_format IN ('json', 'yaml')),
+    payload JSONB NOT NULL,
+    imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (curriculum_id, curriculum_version)
+);
+
+-- Canonical learner timeline substrate (additive, append-only event stream support)
+CREATE TABLE IF NOT EXISTS learner_timelines (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    learner_id TEXT NOT NULL,
+    curriculum_id TEXT NOT NULL,
+    current_curriculum_version INT NOT NULL CHECK (current_curriculum_version >= 1),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (learner_id, curriculum_id)
+);
+
+CREATE TABLE IF NOT EXISTS learner_timeline_counters (
+    timeline_id UUID PRIMARY KEY REFERENCES learner_timelines(id) ON DELETE CASCADE,
+    next_sequence_no BIGINT NOT NULL CHECK (next_sequence_no >= 1) DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS learner_events (
+    id BIGSERIAL PRIMARY KEY,
+    timeline_id UUID NOT NULL REFERENCES learner_timelines(id) ON DELETE CASCADE,
+    sequence_no BIGINT NOT NULL CHECK (sequence_no >= 1),
+    event_id TEXT NOT NULL,
+    learner_id TEXT NOT NULL,
+    curriculum_id TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (timeline_id, sequence_no),
+    UNIQUE (timeline_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS learner_traces (
+    id BIGSERIAL PRIMARY KEY,
+    timeline_id UUID NOT NULL REFERENCES learner_timelines(id) ON DELETE CASCADE,
+    trace_id TEXT NOT NULL,
+    learner_id TEXT NOT NULL,
+    curriculum_id TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (timeline_id, trace_id)
+);
+
+CREATE TABLE IF NOT EXISTS learner_turn_responses (
+    id BIGSERIAL PRIMARY KEY,
+    timeline_id UUID NOT NULL REFERENCES learner_timelines(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    learner_id TEXT NOT NULL,
+    curriculum_id TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (timeline_id, turn_id)
+);
+
+CREATE OR REPLACE FUNCTION reject_immutable_row_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'Table % is append-only; % is not permitted', TG_TABLE_NAME, TG_OP
+        USING ERRCODE = 'check_violation';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_immutable_learner_events ON learner_events;
+CREATE TRIGGER trg_immutable_learner_events
+BEFORE UPDATE OR DELETE ON learner_events
+FOR EACH ROW EXECUTE FUNCTION reject_immutable_row_mutation();
+
+DROP TRIGGER IF EXISTS trg_immutable_learner_traces ON learner_traces;
+CREATE TRIGGER trg_immutable_learner_traces
+BEFORE UPDATE OR DELETE ON learner_traces
+FOR EACH ROW EXECUTE FUNCTION reject_immutable_row_mutation();
+
 INSERT INTO subject_catalog (name, is_default, is_active) VALUES
     ('General Reasoning', TRUE, TRUE),
     ('Algebra Foundations', FALSE, TRUE),
+    ('Foundational Buddhist concepts', FALSE, TRUE),
     ('Scientific Thinking', FALSE, TRUE),
     ('Writing Craft', FALSE, TRUE)
 ON CONFLICT DO NOTHING;
@@ -246,7 +407,13 @@ WHERE name = 'General Reasoning'
 
 UPDATE subject_catalog
 SET is_user_defined = FALSE
-WHERE name IN ('General Reasoning', 'Algebra Foundations', 'Scientific Thinking', 'Writing Craft');
+WHERE name IN (
+    'General Reasoning',
+    'Algebra Foundations',
+    'Foundational Buddhist concepts',
+    'Scientific Thinking',
+    'Writing Craft'
+);
 
 WITH ranked_active AS (
     SELECT
@@ -276,6 +443,27 @@ JOIN (
         ('Algebra Foundations', 'variables_expressions', 'Variables and Expressions', 1, 1),
         ('Algebra Foundations', 'linear_equations', 'Solving Linear Equations', 2, 2),
         ('Algebra Foundations', 'systems_equations', 'Systems of Equations', 3, 3),
+        (
+            'Foundational Buddhist concepts',
+            'three_marks',
+            'Three Marks of Existence',
+            1,
+            1
+        ),
+        (
+            'Foundational Buddhist concepts',
+            'four_noble_truths',
+            'Four Noble Truths',
+            2,
+            2
+        ),
+        (
+            'Foundational Buddhist concepts',
+            'noble_eightfold_path',
+            'Noble Eightfold Path',
+            3,
+            3
+        ),
         ('Scientific Thinking', 'hypothesis_formation', 'Hypothesis Formation', 1, 1),
         ('Scientific Thinking', 'experimental_controls', 'Experimental Controls', 2, 2),
         ('Scientific Thinking', 'interpreting_evidence', 'Interpreting Evidence', 3, 2),
@@ -295,6 +483,16 @@ JOIN (
         ('General Reasoning', 'inference', 'boundary_cases'),
         ('Algebra Foundations', 'variables_expressions', 'linear_equations'),
         ('Algebra Foundations', 'linear_equations', 'systems_equations'),
+        (
+            'Foundational Buddhist concepts',
+            'three_marks',
+            'four_noble_truths'
+        ),
+        (
+            'Foundational Buddhist concepts',
+            'four_noble_truths',
+            'noble_eightfold_path'
+        ),
         ('Scientific Thinking', 'hypothesis_formation', 'experimental_controls'),
         ('Scientific Thinking', 'experimental_controls', 'interpreting_evidence'),
         ('Writing Craft', 'claim_clarity', 'paragraph_structure'),
@@ -318,6 +516,33 @@ CREATE INDEX IF NOT EXISTS idx_subject_catalog_parent ON subject_catalog(parent_
 CREATE INDEX IF NOT EXISTS idx_subject_catalog_creator ON subject_catalog(created_by_user_id);
 CREATE INDEX IF NOT EXISTS idx_subject_progress_user ON learner_subject_progress(user_id);
 CREATE INDEX IF NOT EXISTS idx_subject_user_context_subject ON subject_user_context(subject_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_learning_content_units_active_published
+ON learning_content_units (curriculum_id, curriculum_version, node_id, mode, locale, readability_profile)
+WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS idx_learning_content_units_lookup
+ON learning_content_units (curriculum_id, curriculum_version, node_id, mode, locale, readability_profile, status);
+CREATE INDEX IF NOT EXISTS idx_learning_content_generation_runs_lookup
+ON learning_content_generation_runs (curriculum_id, curriculum_version, node_id, mode, locale, readability_profile, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_learning_content_validation_runs_content
+ON learning_content_validation_runs (content_unit_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runtime_turn_telemetry_created
+ON runtime_turn_telemetry (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runtime_turn_telemetry_status
+ON runtime_turn_telemetry (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runtime_turn_telemetry_degradation
+ON runtime_turn_telemetry (degradation_level, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_migration_artifacts_type_created
+ON migration_artifacts (artifact_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_curriculum_specs_curriculum
+ON curriculum_specs (curriculum_id, curriculum_version DESC);
+CREATE INDEX IF NOT EXISTS idx_learner_events_timeline_sequence
+ON learner_events (timeline_id, sequence_no);
+CREATE INDEX IF NOT EXISTS idx_learner_events_timeline_created_at
+ON learner_events (timeline_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_learner_traces_timeline_created_at
+ON learner_traces (timeline_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_learner_turn_responses_timeline_created_at
+ON learner_turn_responses (timeline_id, created_at);
 
 CREATE INDEX IF NOT EXISTS idx_session_state_user_domain ON session_state(user_id, domain_id);
 CREATE INDEX IF NOT EXISTS idx_tracks_domain ON tracks(domain_id);

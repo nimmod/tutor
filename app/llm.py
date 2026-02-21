@@ -9,7 +9,7 @@ from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from uuid import UUID
 
-from app.schemas import EvaluationResult, TurnBrief
+from app.schemas import EvaluationResult, LearnerProfile, TurnBrief
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,20 @@ class LLMService(Protocol):
         mode: str,
         response_contract: dict[str, Any] | None = None,
     ) -> EvaluationResult: ...
+
+    def generate_builder_artifact(
+        self,
+        *,
+        stage_key: str,
+        stage_title: str,
+        stage_description: str,
+        subject: str,
+        profile: LearnerProfile,
+        subject_context: str | None,
+        user_message: str,
+        stage_messages: list[dict[str, str]],
+        latest_artifacts: dict[str, dict[str, Any]],
+    ) -> dict[str, str]: ...
 
 
 class StubLLMService:
@@ -123,12 +137,20 @@ class StubLLMService:
     ) -> str:
         objective = _objective_label(turn_brief)
         domain = (turn_brief.domain_name or "").strip()
+        low_load_profile = _is_low_load_turn_brief(turn_brief)
         context_line = ""
         if turn_brief.subject_context:
             context_line = turn_brief.subject_context.replace("\n", " | ")
         expected_shape = _expected_response_shape(turn_brief) or "short explanation"
         mode_template = _mode_template_line(mode)
         done_when = _stub_done_when(turn_brief)
+        learning_path = _learning_path_for_turn(turn_brief)
+        current_step_index = _current_learning_step_index(turn_brief, signal)
+        current_step = f"Step {current_step_index}/3 - {learning_path[current_step_index - 1]}"
+        sequence_line = (
+            "You need to learn this in order: "
+            f"1) {learning_path[0]}; 2) {learning_path[1]}; 3) {learning_path[2]}."
+        )
         intent = self.classify_intent(message, signal)
         plan = turn_brief.tutor_plan or {}
         plan_action = str(plan.get("action") or "").strip().upper()
@@ -136,17 +158,28 @@ class StubLLMService:
             plan_action = ""
 
         if signal == "BOOTSTRAP":
-            teach = (
-                f"Let’s begin with {objective} in {domain or 'this subject'}. "
-                "Focus on how it works first, then apply it once in a concrete way."
-            )
-            check = f"What do you think is the most important core idea in {objective}?"
-            work = f"Now try this: {mode_template}"
-            next_step = "Send that, and I’ll decide whether to advance or reteach with you."
+            if low_load_profile:
+                teach = (
+                    f"{sequence_line} Start with {current_step}. "
+                    f"Keep it simple in {domain or 'this subject'}: one idea and one reason."
+                )
+                check = f"What is one simple idea about {objective}?"
+                work = "Write 1 sentence: I think ___ because ___."
+                next_step = "Send it. Then we do one small next step."
+            else:
+                teach = (
+                    f"{sequence_line} Start with {current_step}. "
+                    f"Let’s begin with {objective} in {domain or 'this subject'}."
+                )
+                check = f"What do you think is the most important core idea in {objective}?"
+                work = f"Now try this: {mode_template}"
+                next_step = "Send that, and I’ll decide whether to advance or reteach with you."
             return _structured_stub_response(
                 mode=mode,
                 objective=objective,
                 context_line=context_line,
+                learning_path=learning_path,
+                current_step=current_step,
                 expected_shape=expected_shape,
                 feedback="(none yet; this is your first prompt)",
                 teach=teach,
@@ -157,14 +190,19 @@ class StubLLMService:
             )
 
         if signal == "FATIGUE":
-            teach = f"No rush. For {objective}, we just need one clear idea stated correctly."
+            teach = (
+                f"{sequence_line} Stay on {current_step}. "
+                f"No rush: for {objective}, we just need one clear idea stated correctly."
+            )
             check = "What is one point you feel confident stating right now?"
-            work = "Try one short sentence: one claim and one reason."
+            work = "Write 1 sentence: one claim and one reason."
             next_step = "If that still feels heavy, send 'I\\'m Stuck' and we’ll downshift further."
             return _structured_stub_response(
                 mode=mode,
                 objective=objective,
                 context_line=context_line,
+                learning_path=learning_path,
+                current_step=current_step,
                 expected_shape="one short sentence",
                 feedback="Thanks. We’ll keep this light and just get one clear sentence on the page.",
                 teach=teach,
@@ -185,49 +223,109 @@ class StubLLMService:
         sent_count = _sentence_count(learner_input)
 
         if not learner_input:
-            feedback = "I didn’t receive an answer yet. Write one attempt, even if it’s rough."
+            if low_load_profile:
+                feedback = "Write one short try. It can be rough."
+            else:
+                feedback = "I didn’t receive an answer yet. Write one attempt, even if it’s rough."
         else:
             parts: list[str] = []
             # Format feedback is reliable even for the stub evaluator.
             if min_sent <= sent_count <= max_sent:
-                parts.append("Format looks on-target for the requested length.")
+                parts.append(
+                    "Length is on target." if low_load_profile else "Format looks on-target for the requested length."
+                )
             else:
                 parts.append(
-                    f"Adjust the length: aim for {min_sent}-{max_sent} sentence(s) (you wrote {sent_count})."
+                    (
+                        f"Keep it short: aim for {min_sent}-{max_sent} sentence(s)."
+                        if low_load_profile
+                        else f"Adjust the length: aim for {min_sent}-{max_sent} sentence(s) (you wrote {sent_count})."
+                    )
                 )
 
             if rubric.get("outcome") == "SUCCESS":
-                parts.append("Nice: you included enough detail to work with.")
+                parts.append("Nice work." if low_load_profile else "Nice: you included enough detail to work with.")
             elif rubric.get("outcome") == "PARTIAL":
-                parts.append("You’ve got the idea; add one concrete supporting detail.")
+                parts.append(
+                    "Good start. Add one detail."
+                    if low_load_profile
+                    else "You’ve got the idea; add one concrete supporting detail."
+                )
             else:
-                parts.append("Right now it’s too thin; add a clear claim plus a reason.")
+                parts.append(
+                    "Add one clear claim and one reason."
+                    if low_load_profile
+                    else "Right now it’s too thin; add a clear claim plus a reason."
+                )
             feedback = " ".join(parts)
 
-        teach = (
-            f"Let’s make this feel less like a loop. In {objective}, I’m looking for one clear claim "
-            "and one specific support that shows you understand what the claim means."
-        )
-        if plan_action == "ASK_DEFINITION":
-            check = f"One check question: in one sentence, what does {objective} mean?"
-            work = f"Answer in one sentence with one reason, using this template: {mode_template}"
-        elif plan_action == "ASK_CONTRAST":
-            check = f"One check question: name two things in {objective} and one important difference between them."
-            work = "Write 2-3 sentences: two items, the difference, and one reason the difference matters."
-        elif plan_action == "ASK_APPLICATION":
-            check = f"One check question: how would you apply {objective} to a real situation?"
-            work = "Write 3-4 sentences: situation, what you’d do differently, and why."
-        elif plan_action == "RETRIEVAL_CHECK":
-            check = f"Quick recall: what’s the key point of {objective} in 10-15 words?"
-            work = "Write the recall answer, then one sentence explaining it."
+        if low_load_profile:
+            teach = f"{sequence_line} Today we are on {current_step}. Keep it simple for {objective}: one clear idea and one reason."
         else:
-            check = f"One check question: what is one concrete example (or consequence) of {objective}?"
-            work = f"Answer the check question using this template: {mode_template}"
-        next_step = "After you send it, I’ll tell you what to keep, what to fix, and then we’ll move to the next concept."
+            teach = (
+                f"{sequence_line} Today we are on {current_step}. "
+                f"In {objective}, I’m looking for one clear claim "
+                "and one specific support that shows you understand what the claim means."
+            )
+        target_length = _target_length_instruction(turn_brief.response_contract)
+        one_sentence_target = _is_one_sentence_target(turn_brief.response_contract)
+        if plan_action == "ASK_DEFINITION":
+            check = (
+                f"What does {objective} mean?"
+                if low_load_profile
+                else f"One check question: what does {objective} mean?"
+            )
+            if one_sentence_target or low_load_profile:
+                work = f"Answer in one sentence with one reason, using this template: {mode_template}"
+            else:
+                work = (
+                    f"Write {target_length}: define {objective} clearly and include one reason, "
+                    f"using this template: {mode_template}"
+                )
+        elif plan_action == "ASK_CONTRAST":
+            if low_load_profile:
+                check = f"Name two things in {objective} and one key difference."
+                work = "Write 1 sentence: ___ and ___ are different because ___."
+            else:
+                check = f"One check question: name two things in {objective} and one important difference between them."
+                work = (
+                    f"Write {target_length}: two items, one key difference, and one reason the difference matters."
+                )
+        elif plan_action == "ASK_APPLICATION":
+            if low_load_profile:
+                check = f"Where would you use {objective} in real life?"
+                work = "Write 1 sentence: In ___, I would ___ because ___."
+            else:
+                check = f"One check question: how would you apply {objective} to a real situation?"
+                work = f"Write {target_length}: a real situation, what you’d do, and why."
+        elif plan_action == "RETRIEVAL_CHECK":
+            check = (
+                f"What is the key point of {objective} in 10 words?"
+                if low_load_profile
+                else f"Quick recall: what’s the key point of {objective} in 10-15 words?"
+            )
+            if one_sentence_target or low_load_profile:
+                work = "Write one sentence that gives the recall point and a short reason."
+            else:
+                work = f"Write {target_length}: the recall point and a brief explanation."
+        else:
+            if low_load_profile:
+                check = f"Give one real example of {objective}."
+                work = "Write 1 sentence: I think ___ because ___."
+            else:
+                check = f"One check question: what is one concrete example (or consequence) of {objective}?"
+                work = f"Answer the check question using this template: {mode_template}"
+        next_step = (
+            "Send it. Then we do one small next step."
+            if low_load_profile
+            else "After you send it, I’ll tell you what to keep, what to fix, and then we’ll move to the next concept."
+        )
         return _structured_stub_response(
             mode=mode,
             objective=objective,
             context_line=context_line,
+            learning_path=learning_path,
+            current_step=current_step,
             expected_shape=expected_shape,
             feedback=feedback,
             teach=teach,
@@ -236,6 +334,31 @@ class StubLLMService:
             done_when=done_when,
             next_step=next_step,
             learner_input=learner_input,
+        )
+
+    def generate_builder_artifact(
+        self,
+        *,
+        stage_key: str,
+        stage_title: str,
+        stage_description: str,
+        subject: str,
+        profile: LearnerProfile,
+        subject_context: str | None,
+        user_message: str,
+        stage_messages: list[dict[str, str]],
+        latest_artifacts: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        return _stub_builder_artifact(
+            stage_key=stage_key,
+            stage_title=stage_title,
+            stage_description=stage_description,
+            subject=subject,
+            profile=profile,
+            subject_context=subject_context,
+            user_message=user_message,
+            stage_messages=stage_messages,
+            latest_artifacts=latest_artifacts,
         )
 
     def evaluate_turn(
@@ -274,11 +397,13 @@ class OllamaLLMService:
         model: str,
         timeout_seconds: float,
         fallback: LLMService,
+        strict_failures: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/") + "/"
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.fallback = fallback
+        self.strict_failures = strict_failures
 
     def classify_intent(self, message: str, signal: str | None) -> str:
         # Deterministic/cheap classification preserves one foreground generation call.
@@ -305,6 +430,9 @@ class OllamaLLMService:
             parsed = _parse_json_dict(raw)
             return _validate_plan(parsed, fallback=self.fallback.plan_turn(mode, turn_brief, message, signal))
         except Exception:
+            if self.strict_failures:
+                logger.exception("Ollama planning failed with strict mode enabled")
+                raise
             logger.exception("Ollama planning failed; falling back to stub planning")
             return self.fallback.plan_turn(mode, turn_brief, message, signal)
 
@@ -323,8 +451,57 @@ class OllamaLLMService:
                 return cleaned
             raise ValueError("Empty generation response")
         except Exception:
+            if self.strict_failures:
+                logger.exception("Ollama generation failed with strict mode enabled")
+                raise
             logger.exception("Ollama generation failed; falling back to stub output")
             return self.fallback.generate_tutor_response(mode, turn_brief, message, signal)
+
+    def generate_builder_artifact(
+        self,
+        *,
+        stage_key: str,
+        stage_title: str,
+        stage_description: str,
+        subject: str,
+        profile: LearnerProfile,
+        subject_context: str | None,
+        user_message: str,
+        stage_messages: list[dict[str, str]],
+        latest_artifacts: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        try:
+            raw = self._ollama_generate(
+                _prompt_builder_artifact(
+                    stage_key=stage_key,
+                    stage_title=stage_title,
+                    stage_description=stage_description,
+                    subject=subject,
+                    profile=profile,
+                    subject_context=subject_context,
+                    user_message=user_message,
+                    stage_messages=stage_messages,
+                    latest_artifacts=latest_artifacts,
+                ),
+                system=_system_builder_artifact(),
+            )
+            return _validate_builder_artifact_json(raw)
+        except Exception:
+            if self.strict_failures:
+                logger.exception("Ollama builder generation failed with strict mode enabled")
+                raise
+            logger.exception("Ollama builder generation failed; falling back to stub builder output")
+            return self.fallback.generate_builder_artifact(
+                stage_key=stage_key,
+                stage_title=stage_title,
+                stage_description=stage_description,
+                subject=subject,
+                profile=profile,
+                subject_context=subject_context,
+                user_message=user_message,
+                stage_messages=stage_messages,
+                latest_artifacts=latest_artifacts,
+            )
 
     def evaluate_turn(
         self,
@@ -384,6 +561,9 @@ class OllamaLLMService:
                 scored_at=datetime.now(UTC),
             )
         except Exception:
+            if self.strict_failures:
+                logger.exception("Ollama evaluation failed with strict mode enabled")
+                raise
             logger.exception("Ollama evaluation failed; falling back to stub evaluation")
             return self.fallback.evaluate_turn(
                 exercised_concepts,
@@ -431,12 +611,14 @@ class OpenAILLMService:
         model: str,
         timeout_seconds: float,
         fallback: LLMService,
+        strict_failures: bool = False,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/") + "/"
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.fallback = fallback
+        self.strict_failures = strict_failures
 
     def classify_intent(self, message: str, signal: str | None) -> str:
         # Deterministic/cheap classification preserves one foreground generation call.
@@ -464,6 +646,9 @@ class OpenAILLMService:
             parsed = _parse_json_dict(raw)
             return _validate_plan(parsed, fallback=self.fallback.plan_turn(mode, turn_brief, message, signal))
         except Exception:
+            if self.strict_failures:
+                logger.exception("OpenAI planning failed with strict mode enabled")
+                raise
             logger.exception("OpenAI planning failed; falling back to stub planning")
             return self.fallback.plan_turn(mode, turn_brief, message, signal)
 
@@ -486,8 +671,58 @@ class OpenAILLMService:
                 return cleaned
             raise ValueError("Empty OpenAI generation response")
         except Exception:
+            if self.strict_failures:
+                logger.exception("OpenAI generation failed with strict mode enabled")
+                raise
             logger.exception("OpenAI generation failed; falling back to stub output")
             return self.fallback.generate_tutor_response(mode, turn_brief, message, signal)
+
+    def generate_builder_artifact(
+        self,
+        *,
+        stage_key: str,
+        stage_title: str,
+        stage_description: str,
+        subject: str,
+        profile: LearnerProfile,
+        subject_context: str | None,
+        user_message: str,
+        stage_messages: list[dict[str, str]],
+        latest_artifacts: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        try:
+            raw = self._chat_completion(
+                system=_system_builder_artifact(),
+                prompt=_prompt_builder_artifact(
+                    stage_key=stage_key,
+                    stage_title=stage_title,
+                    stage_description=stage_description,
+                    subject=subject,
+                    profile=profile,
+                    subject_context=subject_context,
+                    user_message=user_message,
+                    stage_messages=stage_messages,
+                    latest_artifacts=latest_artifacts,
+                ),
+                json_mode=True,
+            )
+            return _validate_builder_artifact_json(raw)
+        except Exception:
+            if self.strict_failures:
+                logger.exception("OpenAI builder generation failed with strict mode enabled")
+                raise
+            logger.exception("OpenAI builder generation failed; falling back to stub builder output")
+            return self.fallback.generate_builder_artifact(
+                stage_key=stage_key,
+                stage_title=stage_title,
+                stage_description=stage_description,
+                subject=subject,
+                profile=profile,
+                subject_context=subject_context,
+                user_message=user_message,
+                stage_messages=stage_messages,
+                latest_artifacts=latest_artifacts,
+            )
 
     def evaluate_turn(
         self,
@@ -550,6 +785,9 @@ class OpenAILLMService:
                 scored_at=datetime.now(UTC),
             )
         except Exception:
+            if self.strict_failures:
+                logger.exception("OpenAI evaluation failed with strict mode enabled")
+                raise
             logger.exception("OpenAI evaluation failed; falling back to stub evaluation")
             return self.fallback.evaluate_turn(
                 exercised_concepts,
@@ -618,6 +856,7 @@ def build_llm_service(
     ollama_base_url: str,
     ollama_model: str,
     ollama_timeout_seconds: float,
+    strict_failures: bool = False,
 ) -> LLMService:
     normalized = provider.strip().lower()
     fallback = StubLLMService()
@@ -626,6 +865,8 @@ def build_llm_service(
         return fallback
     if normalized == "openai":
         if not openai_api_key:
+            if strict_failures:
+                raise ValueError("LLM_PROVIDER=openai but OPENAI_API_KEY is missing")
             logger.warning("LLM_PROVIDER=openai but OPENAI_API_KEY is missing; using stub provider")
             return fallback
         return OpenAILLMService(
@@ -634,6 +875,7 @@ def build_llm_service(
             model=openai_model,
             timeout_seconds=openai_timeout_seconds,
             fallback=fallback,
+            strict_failures=strict_failures,
         )
     if normalized == "ollama":
         return OllamaLLMService(
@@ -641,11 +883,174 @@ def build_llm_service(
             model=ollama_model,
             timeout_seconds=ollama_timeout_seconds,
             fallback=fallback,
+            strict_failures=strict_failures,
         )
 
+    if strict_failures:
+        raise ValueError(f"Unknown LLM provider '{provider}'")
     logger.warning("Unknown LLM provider '%s'; using stub provider", provider)
     return fallback
 
+
+def _system_builder_artifact() -> str:
+    return (
+        "You are a curriculum architect building a step-by-step subject plan. "
+        "Return strict JSON only with keys: summary, content. "
+        "summary must be one concise line (5-12 words). "
+        "content must be markdown and include these headings exactly: "
+        "'## Stage Goal', '## Proposed Output', '## Acceptance Checks', '## Next Action'. "
+        "Use numbered items where sequence matters. "
+        "Honor learner profile constraints, especially reading load and age appropriateness."
+    )
+
+
+def _prompt_builder_artifact(
+    *,
+    stage_key: str,
+    stage_title: str,
+    stage_description: str,
+    subject: str,
+    profile: LearnerProfile,
+    subject_context: str | None,
+    user_message: str,
+    stage_messages: list[dict[str, str]],
+    latest_artifacts: dict[str, dict[str, Any]],
+) -> str:
+    context = (subject_context or "(none)").strip()
+    directive = (user_message or "").strip() or "(no new directives)"
+    messages_block = _compact_builder_messages(stage_messages)
+    artifacts_block = _compact_builder_artifacts(latest_artifacts)
+    return (
+        "Build the next stage artifact for a guided content-planning workflow.\n\n"
+        f"Stage key: {stage_key}\n"
+        f"Stage title: {stage_title}\n"
+        f"Stage description: {stage_description}\n"
+        f"Subject: {subject}\n"
+        f"Learner profile: age_band={profile.age_band}, ability_level={profile.ability_level}, "
+        f"writing_fluency={profile.writing_fluency}, cognitive_style={profile.cognitive_style}\n"
+        f"Subject context: {context}\n"
+        f"Latest user directive: {directive}\n\n"
+        "Recent stage messages (oldest to newest):\n"
+        f"{messages_block}\n\n"
+        "Latest approved or draft artifacts by stage:\n"
+        f"{artifacts_block}\n\n"
+        "Rules:\n"
+        "- Keep language plain and explicit.\n"
+        "- Show strict ordering where sequence matters.\n"
+        "- If there is revision feedback in recent messages, incorporate it directly.\n"
+        "- Keep output implementation-oriented and concrete.\n"
+        "- Do not include markdown outside the JSON string fields."
+    )
+
+
+def _validate_builder_artifact_json(raw: str) -> dict[str, str]:
+    parsed = _parse_json_dict(raw)
+    summary = str(parsed.get("summary", "")).strip()
+    content = str(parsed.get("content", "")).strip()
+    if not summary:
+        raise ValueError("Builder artifact JSON missing summary")
+    if not content:
+        raise ValueError("Builder artifact JSON missing content")
+    return {"summary": summary, "content": content}
+
+
+def _compact_builder_messages(stage_messages: list[dict[str, str]], *, limit: int = 8) -> str:
+    rows = stage_messages[-limit:]
+    if not rows:
+        return "- (none)"
+    chunks: list[str] = []
+    for item in rows:
+        role = str(item.get("role") or "unknown").strip().lower()[:20]
+        content = str(item.get("content") or "").strip().replace("\n", " ")
+        if len(content) > 260:
+            content = content[:257] + "..."
+        chunks.append(f"- {role}: {content}")
+    return "\n".join(chunks)
+
+
+def _compact_builder_artifacts(latest_artifacts: dict[str, dict[str, Any]]) -> str:
+    if not latest_artifacts:
+        return "- (none)"
+    lines: list[str] = []
+    for stage in sorted(latest_artifacts.keys()):
+        row = latest_artifacts.get(stage) or {}
+        summary = str(row.get("summary") or "(no summary)").strip()
+        if len(summary) > 160:
+            summary = summary[:157] + "..."
+        content = str(row.get("content") or "").strip().replace("\n", " ")
+        if len(content) > 240:
+            content = content[:237] + "..."
+        lines.append(f"- {stage}: {summary}")
+        if content:
+            lines.append(f"  excerpt: {content}")
+    return "\n".join(lines)
+
+
+def _stub_builder_artifact(
+    *,
+    stage_key: str,
+    stage_title: str,
+    stage_description: str,
+    subject: str,
+    profile: LearnerProfile,
+    subject_context: str | None,
+    user_message: str,
+    stage_messages: list[dict[str, str]],
+    latest_artifacts: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    subject_ctx = (subject_context or "(none)").strip()
+    directive = (user_message or "").strip() or "(no new directives)"
+    recent_revision = ""
+    for msg in reversed(stage_messages):
+        content = str(msg.get("content") or "").strip()
+        if "revision" in content.lower():
+            recent_revision = content
+            break
+
+    previous_summary = ""
+    if stage_key == "concept_map":
+        previous_summary = str((latest_artifacts.get("intake") or {}).get("summary") or "")
+    elif stage_key == "learning_sequence":
+        previous_summary = str((latest_artifacts.get("concept_map") or {}).get("summary") or "")
+    elif stage_key == "assessments":
+        previous_summary = str((latest_artifacts.get("learning_sequence") or {}).get("summary") or "")
+    elif stage_key == "review_publish":
+        previous_summary = str((latest_artifacts.get("assessments") or {}).get("summary") or "")
+
+    summary = f"{stage_title} draft for {subject}"
+    proposed_output = [
+        "1. Define the concrete deliverable for this stage.",
+        "2. List the ordered steps the learner or author must follow.",
+        "3. Add one adaptation for reading load and age-appropriateness.",
+    ]
+    if previous_summary:
+        proposed_output.insert(0, f"0. Anchor this stage to prior artifact: {previous_summary}.")
+
+    checks = [
+        "Contains explicit ordering with numbered steps.",
+        "Uses plain language and avoids dense paragraphs.",
+        "Directly references learner profile constraints.",
+    ]
+    if recent_revision:
+        checks.append("Revision feedback from the previous turn is explicitly incorporated.")
+
+    next_action = "Reply with APPROVE to advance, or REVISE plus one change request."
+    content = (
+        "## Stage Goal\n"
+        f"- {stage_title}: {stage_description}\n"
+        f"- Subject: {subject}\n"
+        f"- Learner profile: {profile.age_band}/{profile.ability_level}/{profile.writing_fluency}/{profile.cognitive_style}\n"
+        f"- Subject context: {subject_ctx}\n\n"
+        "## Proposed Output\n"
+        + "\n".join(f"- {line}" for line in proposed_output)
+        + f"\n- Latest directive: {directive}\n"
+        + (f"- Revision note in context: {recent_revision}\n" if recent_revision else "")
+        + "\n## Acceptance Checks\n"
+        + "\n".join(f"- {line}" for line in checks)
+        + "\n\n## Next Action\n"
+        f"- {next_action}\n"
+    )
+    return {"summary": summary, "content": content}
 
 
 def _parse_json_dict(text: str) -> dict[str, Any]:
@@ -682,6 +1087,7 @@ def _prompt_plan(mode: str, turn_brief: TurnBrief, message: str, signal: str | N
     recent_block = "\n".join(recent) if recent else "(none)"
     contract_block = _format_contract_block(turn_brief.response_contract or {})
     cognitive_style = (turn_brief.cognitive_style or "mixed").strip()
+    low_load_profile = _is_low_load_turn_brief(turn_brief)
 
     # Keep this small: the goal is to pick a micro-action, not write the lesson.
     return (
@@ -691,10 +1097,13 @@ def _prompt_plan(mode: str, turn_brief: TurnBrief, message: str, signal: str | N
         "- Pick ONE action that reduces repetition and targets the learner's weakest point.\n"
         "- Prefer variety: do not pick the same action as the last tutor turn if recent dialogue shows repetition.\n"
         "- subtopic is optional (string). If present, it should be a short noun phrase aligned to the Objective.\n"
+        "- If low-load profile is true, choose an action that can be answered in ONE short sentence.\n"
+        "- If low-load profile is true, prefer concrete examples over abstract tasks.\n"
         "\n"
         f"Mode: {mode}\n"
         f"Domain: {domain}\n"
         f"Objective: {objective}\n"
+        f"Low-load profile: {'YES' if low_load_profile else 'NO'}\n"
         f"Fatigue signal: {signal or 'NONE'}\n"
         f"Response contract:\n{contract_block}\n"
         f"Learner cognitive-style brief:\n{cognitive_style}\n"
@@ -721,6 +1130,7 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
     subject_context = turn_brief.subject_context or "(none)"
     cognitive_style = turn_brief.cognitive_style.strip() or "mixed"
     response_contract = turn_brief.response_contract or {}
+    low_load_profile = _is_low_load_turn_brief(turn_brief)
     contract_block = _format_contract_block(response_contract)
     plan_block = "(none)"
     if isinstance(turn_brief.tutor_plan, dict) and turn_brief.tutor_plan:
@@ -730,6 +1140,10 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
             plan_block = "(unavailable)"
     mode_template = _mode_template_line(mode)
     expected_shape = _expected_response_shape(turn_brief) or "short explanation"
+    learning_path = _learning_path_for_turn(turn_brief)
+    current_step_index = _current_learning_step_index(turn_brief, signal)
+    current_step = learning_path[current_step_index - 1]
+    learning_path_block = "\n".join(f"{index + 1}. {step}" for index, step in enumerate(learning_path))
 
     normalized_objective = (objective or "").lower()
     subtopic_menu = ""
@@ -830,6 +1244,8 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
     output_shape_instruction = "Use the response contract details exactly."
     section_template = (
         "Use EXACT section headings in this order:\n"
+        "Learning path:\n1. ...\n2. ...\n3. ...\n"
+        "Current step: Step N/3 - ...\n"
         "Expected response shape: ...\n"
         "Feedback: ...\n"
         "Teach: ...\n"
@@ -840,6 +1256,18 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
     )
     style_instruction = (
         "Cognitive-style brief: treat it as binding and reflect it directly in your task framing."
+    )
+    sequence_instruction = (
+        "Sequence policy (STRICT): be directive, not optional. "
+        "State that the learner needs to complete Step 1 -> Step 2 -> Step 3 in that order, "
+        "and keep the same step order across turns."
+    )
+    step_focus_instruction = (
+        "Current-step policy (STRICT): Teach, Check, and Work must target only the Current step for this turn."
+    )
+    mode_switching_instruction = (
+        "Mode-switch policy: always honor the Mode value for this turn. "
+        "If mode changes in later turns, keep the same learning-path order and only change instructional style."
     )
     tone_instruction = (
         "Tone: teacher-like and conversational. Give ideas a little room to breathe, "
@@ -866,6 +1294,16 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
         "Work must be exactly one instruction sentence, and it must not simply restate the Check."
     )
     subtopic_block = f"{subtopic_menu}\n" if subtopic_menu else ""
+    low_load_instruction = ""
+    if low_load_profile and signal != "FATIGUE":
+        low_load_instruction = (
+            "Low-load profile (STRICT): Use simple words and short sentences. "
+            "Keep each section to one short sentence. "
+            "Work must be one step only. "
+            "Use one idea per section. "
+            "Keep each learning-path step short and concrete. "
+            "Avoid abstract phrasing and multi-clause instructions."
+        )
     if signal == "BOOTSTRAP":
         bootstrap_instruction = (
             "This is the first tutor message in a new session. "
@@ -883,6 +1321,8 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
         output_shape_instruction = "Downshift load: keep each section short and low-friction."
         section_template = (
             "Use EXACT section headings in this order:\n"
+            "Learning path:\n1. ...\n2. ...\n3. ...\n"
+            "Current step: Step N/3 - ...\n"
             "Expected response shape: one short sentence\n"
             "Feedback: one supportive line\n"
             "Teach: one short teaching line\n"
@@ -902,16 +1342,22 @@ def _prompt_generate(mode: str, turn_brief: TurnBrief, message: str, signal: str
         f"Learner cognitive-style brief:\n{cognitive_style}\n"
         f"Subject context:\n{subject_context}\n"
         f"Fatigue signal: {signal or 'NONE'}\n"
+        f"Required learning path (keep order exactly):\n{learning_path_block}\n"
+        f"Current step target: Step {current_step_index}/3 - {current_step}\n"
         f"Learner message: {message or '(empty)'}\n"
         f"Recent dialogue:\n{recent_block}\n\n"
         f"{mode_instruction}\n"
         f"{section_template}\n"
         "Feedback requirements: give 1-2 sentences responding to the learner message specifically. "
         "Do not restate the question; say what was good, what was missing, and one concrete fix.\n"
+        f"{sequence_instruction}\n"
+        f"{step_focus_instruction}\n"
+        f"{mode_switching_instruction}\n"
         f"{alignment_instruction}\n"
         f"{rotation_instruction}\n"
         f"{subtopic_block}"
         f"{anti_overanswer_instruction}\n"
+        f"{low_load_instruction}\n"
         f"{output_shape_instruction}\n"
         f"{tone_instruction}\n"
         f"{style_instruction}\n"
@@ -1094,6 +1540,18 @@ def _expected_sentence_band(response_contract: dict[str, Any] | None) -> tuple[i
     return (2, 3)
 
 
+def _target_length_instruction(response_contract: dict[str, Any] | None) -> str:
+    if not response_contract:
+        return "2-3 sentences"
+    target_length = str(response_contract.get("target_length", "")).strip()
+    return target_length or "2-3 sentences"
+
+
+def _is_one_sentence_target(response_contract: dict[str, Any] | None) -> bool:
+    minimum, maximum = _expected_sentence_band(response_contract)
+    return minimum == 1 and maximum == 1
+
+
 def _sentence_count(text: str) -> int:
     if not text.strip():
         return 0
@@ -1181,6 +1639,8 @@ def _structured_stub_response(
     mode: str,
     objective: str,
     context_line: str,
+    learning_path: list[str],
+    current_step: str,
     expected_shape: str,
     feedback: str | None,
     teach: str,
@@ -1193,6 +1653,10 @@ def _structured_stub_response(
     lines = [f"Mode: {mode}. Objective: {objective}."]
     if context_line:
         lines.append(f"Context: {context_line}")
+    lines.append("Learning path:")
+    for index, step in enumerate((learning_path or [])[:3]):
+        lines.append(f"{index + 1}. {step}")
+    lines.append(f"Current step: {current_step}")
     lines.append(f"Expected response shape: {expected_shape}.")
     if feedback is not None:
         lines.append(f"Feedback: {feedback}")
@@ -1214,3 +1678,42 @@ def _objective_label(turn_brief: TurnBrief) -> str:
     if turn_brief.current_objective is not None:
         return str(turn_brief.current_objective)
     return "current concept"
+
+
+def _is_low_load_turn_brief(turn_brief: TurnBrief) -> bool:
+    age_band = (turn_brief.age_band or "").strip().lower()
+    ability_level = (turn_brief.ability_level or "").strip().lower()
+    writing_fluency = (turn_brief.writing_fluency or "").strip().lower()
+    if age_band != "teen":
+        return False
+    return ability_level == "foundational" or writing_fluency == "emerging"
+
+
+def _learning_path_for_turn(turn_brief: TurnBrief) -> list[str]:
+    objective = _objective_label(turn_brief)
+    if _is_low_load_turn_brief(turn_brief):
+        return [
+            f"Name the key idea in {objective}",
+            f"Give one real example of {objective}",
+            "Explain why your example fits",
+        ]
+    return [
+        f"Define the core claim for {objective}",
+        f"Apply {objective} to one concrete case",
+        "Defend the claim with one clear reason",
+    ]
+
+
+def _current_learning_step_index(turn_brief: TurnBrief, signal: str | None) -> int:
+    if signal == "BOOTSTRAP":
+        return 1
+    objective = turn_brief.current_objective
+    objective_key = str(objective) if objective is not None else ""
+    mastery_value = 0.0
+    if objective_key:
+        mastery_value = float(turn_brief.mastery_snapshot.get(objective_key, 0.0) or 0.0)
+    if mastery_value >= 0.67:
+        return 3
+    if mastery_value >= 0.34:
+        return 2
+    return 1
