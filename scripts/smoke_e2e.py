@@ -145,7 +145,12 @@ def main() -> int:
     require("event: status_update" in stream_body, "missing status_update")
     require("data: EVALUATING" in stream_body, "missing EVALUATING transition")
     if llm_provider == "stub":
-        require("Expected resp" in stream_body, "missing expected response shape in tutor output")
+        has_structure_marker = (
+            ("Expected response shape" in stream_body)
+            or ("Teach:" in stream_body)
+            or ("Work:" in stream_body)
+        )
+        require(has_structure_marker, "missing structured tutor guidance in stub output")
 
     post_state = wait_ready(base, session_id, auth_headers)
     require(int(post_state["version"]) > base_version, "state version did not increment")

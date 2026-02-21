@@ -5,8 +5,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 DB_URL="${DATABASE_URL:-postgresql://postgres:postgres@localhost:5432/agentic_tutor}"
-APP_URL="${APP_URL:-http://127.0.0.1:8000}"
+APP_HOST="${APP_HOST:-127.0.0.1}"
+APP_PORT="${APP_PORT:-8000}"
+APP_URL="${APP_URL:-http://${APP_HOST}:${APP_PORT}}"
 LLM_PROVIDER="${LLM_PROVIDER:-stub}"
+LLM_STRICT_FAILURES="${LLM_STRICT_FAILURES:-false}"
 ADMIN_TOKEN="${ADMIN_TOKEN:-change-me}"
 OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.openai.com/v1}"
@@ -21,6 +24,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if lsof -iTCP:"$APP_PORT" -sTCP:LISTEN -n -P >/dev/null 2>&1; then
+  echo "Port ${APP_PORT} is already in use. Set APP_PORT to a free port (for example APP_PORT=8010)."
+  exit 1
+fi
+
 echo "[1/4] Starting Postgres container"
 docker compose up -d postgres >/dev/null
 
@@ -30,15 +38,21 @@ docker exec -i agentic_tutor_postgres psql -U postgres -d agentic_tutor < sql/00
 echo "[3/4] Starting app"
 DATABASE_URL="$DB_URL" \
 LLM_PROVIDER="$LLM_PROVIDER" \
+LLM_STRICT_FAILURES="$LLM_STRICT_FAILURES" \
 ADMIN_TOKEN="$ADMIN_TOKEN" \
 OPENAI_API_KEY="$OPENAI_API_KEY" \
 OPENAI_BASE_URL="$OPENAI_BASE_URL" \
 OPENAI_MODEL="$OPENAI_MODEL" \
 OPENAI_TIMEOUT_SECONDS="$OPENAI_TIMEOUT_SECONDS" \
-.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 >/tmp/agentic_tutor_uvicorn.log 2>&1 &
+.venv/bin/uvicorn app.main:app --host "$APP_HOST" --port "$APP_PORT" >/tmp/agentic_tutor_uvicorn.log 2>&1 &
 APP_PID=$!
 
 for _ in {1..40}; do
+  if ! kill -0 "$APP_PID" >/dev/null 2>&1; then
+    echo "App process exited before readiness check. Logs:"
+    cat /tmp/agentic_tutor_uvicorn.log
+    exit 1
+  fi
   if curl -fsS "$APP_URL/" >/dev/null 2>&1; then
     break
   fi
@@ -57,6 +71,7 @@ curl -fsS -H "x-admin-token: $ADMIN_TOKEN" "$APP_URL/admin/health" >/dev/null
 echo "[4/4] Running smoke"
 DATABASE_URL="$DB_URL" \
 LLM_PROVIDER="$LLM_PROVIDER" \
+LLM_STRICT_FAILURES="$LLM_STRICT_FAILURES" \
 OPENAI_API_KEY="$OPENAI_API_KEY" \
 OPENAI_BASE_URL="$OPENAI_BASE_URL" \
 OPENAI_MODEL="$OPENAI_MODEL" \
