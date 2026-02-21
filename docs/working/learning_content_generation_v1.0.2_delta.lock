@@ -1,0 +1,8 @@
+version: 1.0.2
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/learning_content_generation_v1.0.2_delta.md
+sha256: 7da6c483bc9a8ecc0e1a155b459b2bda84edb347e53263dd8a4a4f1e98e03d02
+notes:
+  - Direct edits to learning_content_generation_v1.0.2_delta.md are disallowed.
+  - Any changes require a new versioned content-generation delta document.

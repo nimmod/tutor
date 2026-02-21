@@ -1,0 +1,8 @@
+version: 1.0.2
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/bridge_planning_policy_v1.0.2_delta.md
+sha256: 3fbd014115aa00b8d1fe452cbce0d487755e84be7e820c8d82a0d6ffa4727041
+notes:
+  - Direct edits to bridge_planning_policy_v1.0.2_delta.md are disallowed.
+  - Any changes require a new versioned bridge planning delta document.

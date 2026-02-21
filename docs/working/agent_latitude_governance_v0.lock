@@ -1,0 +1,8 @@
+version: 0.1.1
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/agent_latitude_governance_v0.md
+sha256: 7cda223ac7cdba915a9520228cf46e876cf7e5bab1e0f02f9af1507ae40e15d2
+notes:
+  - Direct edits to agent_latitude_governance_v0.md are disallowed.
+  - Any changes require a new versioned governance spec or delta document.

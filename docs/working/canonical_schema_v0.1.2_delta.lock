@@ -1,0 +1,8 @@
+version: 0.1.2
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/canonical_schema_v0.1.2_delta.md
+sha256: 6bd5ab2bc84589e8ef640a914a58ec8ac8da8e51dbf41310e160f992050fa012
+notes:
+  - Direct edits to canonical_schema_v0.1.2_delta.md are disallowed.
+  - Any changes require a new versioned canonical schema delta document.

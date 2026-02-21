@@ -1,0 +1,8 @@
+version: 0.2.2
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/multi_agent_runtime_v0.2.2_delta.md
+sha256: a09df1fe3ea1c0646997485821837a7123d0c4caa11e6645e4fa01f7f387ddcd
+notes:
+  - Direct edits to multi_agent_runtime_v0.2.2_delta.md are disallowed.
+  - Any changes require a new versioned runtime delta document.

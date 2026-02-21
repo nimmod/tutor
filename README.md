@@ -14,6 +14,7 @@ Deterministic FastAPI implementation of the V0 handoff docs.
    - `export ADMIN_TOKEN='change-me'`
    - optional LLM provider config:
      - `export LLM_PROVIDER='openai'` (default)
+     - `export LLM_STRICT_FAILURES='true'` (fail fast instead of fallback to stub)
      - `export LLM_PROVIDER='stub'`
      - `export OPENAI_API_KEY='...'`
      - `export OPENAI_MODEL='gpt-4.1-mini'`
@@ -35,6 +36,8 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 - The app serves the built Vue bundle from `frontend-vue/dist` at `/`.
 - If the Vue bundle is missing, `/` falls back to the legacy static UI.
 - The legacy UI is always available at `/legacy`.
+- Lightweight human pipeline probe UI is available at:
+  - `http://127.0.0.1:8000/?ui=probe`
 - Migrated flow in this preview:
   - learner identity (`Create User`, `Load User by API key`, `Reset User`)
   - learner profile load/save (`age_band`, `ability_level`, `writing_fluency`, `cognitive_style`)
@@ -89,8 +92,39 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 
 - Unit/API tests (default): `make test`
 - DB integration tests (requires `DATABASE_URL` + Postgres): `make test-integration`
-- CI workflow runs both suites on push/PR: `.github/workflows/ci.yml`
-- Rollout/tuning playbook: `docs/rollout_playbook.md`
+- Live learner integration tests (requires `DATABASE_URL` and `LIVE_LEARNER_OPENAI_API_KEY` or `OPENAI_API_KEY`): `make test-live`
+  - excludes manual canary tests by default (`-m "integration and llm_live and not canary"`)
+  - emits JSONL report to `test_artifacts/live_llm_report.jsonl` (override with `LIVE_TEST_REPORT_PATH`)
+  - optional gates: `LIVE_MAX_TURNS_TO_PROGRESSION`, `LIVE_MAX_SUBMIT_LATENCY_MS`, `LIVE_MAX_LEARNER_CALL_LATENCY_MS`
+- Manual live canary (20-50 turns with pass/fail gates): `make test-live-canary`
+  - required: `RUN_LIVE_LEARNER_CANARY=1` (set automatically by target)
+  - tunables: `LIVE_CANARY_TURNS` (must be 20..50), `LIVE_CANARY_REPLAY_EVERY` (>=1)
+  - enforced gates: objective progression (>=1 shift), mode transitions (>=2 distinct modes), strict replay checks, fatigue invariants, submit/learner latency caps
+- Foundational runtime simulation tests (stub learner): `pytest -q tests/test_foundational_tutor_simulation.py::test_foundational_stub_learner_simulation_validates_submit_contract`
+- Optional live learner simulation (calls OpenAI to impersonate a learner):
+  - `export RUN_LIVE_LEARNER_TESTS=1`
+  - `export LIVE_LEARNER_OPENAI_API_KEY='...'` (or reuse `OPENAI_API_KEY`)
+  - optional: `export LIVE_LEARNER_OPENAI_MODEL='gpt-4.1-mini'`
+  - run: `pytest -q -m llm_live tests/test_foundational_tutor_simulation.py::test_foundational_live_llm_learner_simulation_validates_submit_contract`
+ - Live test workflow (manual + nightly): `.github/workflows/live_llm_tests.yml`
+ - Rollout/tuning playbook: `docs/rollout_playbook.md`
+
+### Manual Canary Runbook
+
+- Run:
+  - `DATABASE_URL=... LIVE_LEARNER_OPENAI_API_KEY=... LIVE_CANARY_TURNS=25 LIVE_CANARY_REPLAY_EVERY=5 make test-live-canary`
+- Pass criteria:
+  - pytest exit code is `0`
+  - canary report row in `test_artifacts/live_llm_report.jsonl` shows:
+    - `objective_shifts >= 1`
+    - `len(distinct_modes) >= 2`
+    - `replay_checks >= 1`
+    - `max_submit_latency_ms <= LIVE_MAX_SUBMIT_LATENCY_MS`
+    - `max_learner_call_latency_ms <= LIVE_MAX_LEARNER_CALL_LATENCY_MS`
+- Fail handling:
+  - if replay diagnostics appear, treat as deterministic/replay integrity regression
+  - if latency gates fail, treat as runtime performance/SLO regression
+  - if objective/mode gates fail, treat as tutor behavior regression
 
 ## Smoke Test
 
@@ -104,6 +138,18 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 ## One-Command Local E2E
 
 - `make e2e-local`
+- optional port override if `8000` is already in use:
+  - `APP_PORT=8010 make e2e-local`
+- script now fails fast when target port is occupied, rather than silently checking a different running process.
+
+## Release Hardening
+
+- Full local hardening gate (requires `DATABASE_URL`):
+  - `make release-hardening`
+  - runs full pytest suite, then local E2E smoke (`scripts/e2e_local.sh`) on `APP_PORT=8010` by default.
+- Compose/stack hardening gate:
+  - `make release-hardening-stack`
+  - runs stack startup, admin health, and tutor smoke (`scripts/smoke_stack.sh`).
 
 ## Recovery Utility
 
@@ -151,3 +197,4 @@ Deterministic FastAPI implementation of the V0 handoff docs.
 - `LLM_PROVIDER=openai` is the default and uses the OpenAI Chat Completions API (`OPENAI_API_KEY` required), with automatic fallback to stub on provider errors.
 - `LLM_PROVIDER=stub` keeps deterministic local behavior.
 - `LLM_PROVIDER=ollama` uses local Ollama for tutor generation/evaluation, with automatic fallback to stub on provider errors.
+- Set `LLM_STRICT_FAILURES=true` to disable fallback behavior and fail the request when provider calls fail.

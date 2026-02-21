@@ -13,6 +13,8 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+test_artifacts/
+.playwright-cli/
 
 # Build artifacts
 build/

@@ -1,0 +1,8 @@
+version: 0.1.1
+status: locked_for_implementation
+locked_at: 2026-02-20T00:00:00Z
+file: docs/working/canonical_schema_v0.1.1.md
+sha256: c5a963d83aaad30b867e0d8f650677381d8a0694927ae0d3f433f0d5f9dfdaa1
+notes:
+  - Direct edits to canonical_schema_v0.1.1.md are disallowed.
+  - Any changes require a new versioned spec or delta document.

@@ -1,0 +1,8 @@
+version: 1.0.2
+status: locked_for_implementation
+locked_at: 2026-02-19T00:00:00Z
+file: docs/working/runtime_ops_slo_v1.0.2_delta.md
+sha256: 29c502e5960c6cbe8450dc9109a7bbecc514a674eb30303e18f52b205ca1638e
+notes:
+  - Direct edits to runtime_ops_slo_v1.0.2_delta.md are disallowed.
+  - Any changes require a new versioned runtime ops/SLO delta document.

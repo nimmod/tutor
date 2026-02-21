@@ -1,0 +1,60 @@
+name: Live LLM Tests
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * *"
+
+jobs:
+  live-llm-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: agentic_tutor
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentic_tutor"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/agentic_tutor
+      LLM_PROVIDER: stub
+      ADMIN_TOKEN: integration-admin
+      RUN_LIVE_LEARNER_TESTS: "1"
+      RUN_LIVE_LEARNER_CANARY: "0"
+      LIVE_TEST_REPORT_PATH: test_artifacts/live_llm_report.jsonl
+      LIVE_LEARNER_OPENAI_API_KEY: ${{ secrets.LIVE_LEARNER_OPENAI_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Create venv
+        run: make venv
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Run live learner integration tests
+        run: make test-live
+
+      - name: Upload live test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-llm-test-report
+          path: test_artifacts/live_llm_report.jsonl
+          if-no-files-found: warn
